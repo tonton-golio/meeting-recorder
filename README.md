@@ -1,6 +1,6 @@
 # Meeting Recorder
 
-Record both sides of a call from the macOS menu bar, review who said what, and save a timestamped Markdown transcript. Transcription and speaker matching run on your Mac.
+Record both sides of a call from the macOS notch, review who said what, and save a timestamped Markdown transcript. Transcription and speaker matching run on your Mac.
 
 [![Build](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml/badge.svg)](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
@@ -42,7 +42,7 @@ If system audio is missing after granting permission, quit and reopen the app. m
 
 ## Record and review
 
-1. Get everyone’s permission to record. Start and stop from the menu bar or use **Control–Option–R**.
+1. Get everyone’s permission to record. Start and stop from the notch or use **Control–Option–R**.
 2. [WhisperKit](https://github.com/argmaxinc/WhisperKit) transcribes the audio on device. [FluidAudio](https://github.com/FluidInference/FluidAudio) separates speakers. The app uses the microphone and system audio tracks to help distinguish similar voices.
 3. Review speaker labels, correct mistakes, and optionally save voice samples in **People** for future meetings.
 4. Save the transcript as Markdown with YAML front matter and optional Obsidian links. Settings lets you choose the output folder, automatic transcription, automatic saving, and audio retention.
