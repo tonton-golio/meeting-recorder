@@ -9,6 +9,8 @@ swift/.build/
 
 # Build artifacts
 swift/build/MeetingRecorder
+/swift/.dmg-stage/
+/release/
 
 # Xcode (if opened)
 *.xcodeproj/
@@ -20,6 +22,7 @@ DerivedData/
 .claude/settings.local.json
 
 # IDE
+.serena/
 .vscode/
 .idea/
 *.swp
