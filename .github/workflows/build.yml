@@ -1,14 +1,24 @@
 name: Build
+
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Build
+    runs-on: macos-26
+    defaults:
+      run:
         working-directory: swift
-        run: swift build -c release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: swift build -c release --disable-automatic-resolution
+      - run: swift run -c release --skip-build SpeakerMatchingCoreChecks
+      - run: swift test
+      - run: bash -n app-bundle.sh && bash -n build.sh && bash -n package-dmg.sh

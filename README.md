@@ -1,87 +1,64 @@
 # Meeting Recorder
 
-Record both sides of a call from the macOS notch, review who said what, and save a timestamped Markdown transcript. Transcription and speaker matching run on your Mac.
+Record both sides of a call from the macOS notch. Review a timestamped transcript, correct speaker labels, and save your notes as Markdown. Transcription and speaker matching run on your Mac.
 
-[![Build](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml/badge.svg)](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml)
-![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
-![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-required-orange)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[Download the latest release](https://github.com/tonton-golio/meeting-recorder/releases/latest) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
-## Download
+## Screenshots
 
-[Download the latest release](https://github.com/tonton-golio/meeting-recorder/releases/latest) and choose the `.dmg` under **Assets**.
+<p>
+  <img src="assets/notch-idle.png" width="46%" alt="Idle notch panel with recent recordings and a Record button">
+  <img src="assets/notch-recording.png" width="46%" alt="Active notch panel showing elapsed time and Stop Recording">
+</p>
 
-**Requirements** — An Apple Silicon Mac (M1 or later) running macOS 14 Sonoma or later. Connect to the internet for the first model downloads and when switching to a new model.
+**Recording detail** · Click a timestamp to play that part of the meeting.
 
-1. Open the downloaded DMG.
-2. Drag **Meeting Recorder** onto the **Applications** folder in the disk image.
-3. Eject the disk image and open **Meeting Recorder** from Applications.
+![Q2 Launch Planning with speaker labels, transcript editing, and playback controls](assets/recording-detail.png)
 
-### First launch
+**Speaker review** · Preview a voice, confirm a match, or name a new speaker.
 
-The app is **ad-hoc signed and not notarized by Apple**. Only proceed if you trust the download and have verified its source.
+<img src="assets/speaker-review.png" width="570" alt="Speaker review with a match, suggestions, and an unnamed voice">
 
-- In Finder, right-click **Meeting Recorder** in Applications and choose **Open**. Confirm if prompted.
-- If macOS blocks the app because it cannot verify the developer, go to **System Settings → Privacy & Security** after the first launch attempt. Click **Open Anyway**, then confirm. See [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+All screenshots use fictional meetings and speakers.
 
-For a verified copy, the following Terminal command removes the quarantine attribute from this app. It bypasses the first-launch check.
+## Install
+
+Requires **macOS 14 or later on Apple silicon**. The first transcription and voice setup need an internet connection to download models. Switching models may require another download.
+
+1. Choose the DMG under **Assets** on the [releases page](https://github.com/tonton-golio/meeting-recorder/releases).
+2. Open it, drag **Meeting Recorder** to **Applications**, and eject the disk image.
+3. Open **Meeting Recorder** from Applications.
+
+The app is **ad-hoc signed and not notarized**. Only proceed with a copy you trust. If macOS blocks the first launch, try opening the app once, then go to **System Settings → Privacy & Security → Open Anyway** and confirm. See the [macOS first-launch guide](https://support.apple.com/en-us/102445).
+
+For a verified copy, this alternative removes the quarantine attribute from the installed app and bypasses that first-launch check.
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/Meeting Recorder.app"
 ```
 
-### Permissions
-
-| Permission | What it enables |
-| --- | --- |
-| Microphone | Required to record your voice or an in-person meeting. |
-| Screen & System Audio Recording (Screen Recording on some versions) | Optional. Captures sound from other apps, including remote participants. Without it, recording continues with the microphone alone. |
-| Notifications | Optional. Shows alerts when transcription starts or a file is saved. |
-
-If system audio is missing after granting permission, quit and reopen the app. macOS may ask for permissions again after an update.
-
 ## Record and review
 
-1. Get everyone’s permission to record. Start and stop from the notch or use **Control–Option–R**.
-2. [WhisperKit](https://github.com/argmaxinc/WhisperKit) transcribes the audio on device. [FluidAudio](https://github.com/FluidInference/FluidAudio) separates speakers. The app uses the microphone and system audio tracks to help distinguish similar voices.
-3. Review speaker labels, correct mistakes, and optionally save voice samples in **People** for future meetings.
-4. Save the transcript as Markdown with YAML front matter and optional Obsidian links. Settings lets you choose the output folder, automatic transcription, automatic saving, and audio retention.
+1. Get everyone’s permission to record. Allow **Microphone** access. To include remote voices, also allow **Screen & System Audio Recording** (called **Screen Recording** on some versions). Quit and reopen the app if needed.
+2. Click the microphone at the notch, then **Record**. On a display without a notch, the controls sit at the top center. Close the main window to keep the controls available. Use **⌘R** in the window or **Control–Option–R** from another app. The global shortcut may need Accessibility permission.
+3. Click **Stop Recording**. By default, WhisperKit transcribes the audio and FluidAudio separates speakers. Confirm, change, or skip the suggested names. Reopen unresolved labels later with **Tag speakers**.
+4. Edit the transcript, add notes, and save. Automatic saving waits for speaker review. **Settings** controls the model, language, automation, storage, and retention. Configure a people pages folder to link names to existing Obsidian notes.
 
-The default data folder is `~/.meeting-recorder/`. The `recordings/` folder holds the index, mixed audio and separate tracks. The `people/` folder holds voice samples and speaker profiles. Saved Markdown goes to `meetings/` by default. Keep these folders private.
+The default data folder is `~/.meeting-recorder/`. The `recordings/` folder holds the index, mixed audio, and separate tracks. The `people/` folder holds voice profiles and clips. Markdown goes to `meetings/` by default. Keep these folders private. Deleting audio leaves saved voice samples and exported notes intact.
 
 ## Build from source
 
-Use Xcode with Swift 6.2 or later for the pinned dependencies. Swift Package Manager downloads dependencies on the first build.
+Use Xcode with Swift 6.2 or newer. From a checkout of this repository, build the release executables and run the checks.
 
 ```sh
-git clone https://github.com/tonton-golio/meeting-recorder.git
-cd meeting-recorder/swift
-swift build -c release --product MeetingRecorder
+cd swift
+swift build -c release
+swift run -c release SpeakerMatchingCoreChecks
+swift test
 ```
 
-This compiles the executable in `.build/release/`. To build and install a developer copy, run `./build.sh` from `swift/`. **This replaces any existing `/Applications/Meeting Recorder.app`.** The script uses a local `MeetingRecorder Dev` signing identity if available and otherwise signs ad hoc.
+Swift Package Manager fetches the pinned dependencies on the first build. The executable alone lacks the app bundle’s permission descriptions. To install a local app, run `./build.sh` from `swift/`. **This replaces any existing /Applications/Meeting Recorder.app** after verifying the new bundle. It uses a local `MeetingRecorder Dev` signing identity if available and otherwise signs ad hoc.
 
-### Build the DMG
+To build a DMG without installing anything, run `./package-dmg.sh` from `swift/`. It assembles a fresh ad-hoc signed bundle in a temporary staging folder and verifies the compressed image at `release/MeetingRecorder-1.0.0.dmg`. Use `DMG_LAYOUT=plain ./package-dmg.sh` to skip Finder automation and mounting.
 
-From `swift/`, run the packaging script directly. It builds and signs a fresh app under `swift/.dmg-stage/` and leaves installed apps untouched.
-
-```sh
-./package-dmg.sh
-```
-
-The script verifies the compressed disk image and writes it to the repository’s `release/` folder. For v1.0.0 the file is `release/MeetingRecorder-1.0.0.dmg`. If Finder automation or writable disk images are unavailable, the DMG uses the default Finder layout.
-
-## Versioning
-
-Releases use semantic versioning and Git tags of the form `vX.Y.Z`. Set `VERSION` in [swift/app-bundle.sh](swift/app-bundle.sh) for the app version and DMG filename. Increment `BUILD_NUMBER` for the internal bundle build. See the [changelog](CHANGELOG.md).
-
-## Technical notes
-
-- [Product specification](docs/SPEC.md)
-- [Speaker identification and matching](docs/SPEAKER_IDENTIFICATION_EXPERIMENTS.md)
-- [System audio capture diagnostics](docs/SYSTEM_AUDIO_CAPTURE_EXPERIMENTS.md)
-- [Architecture and component guide](CLAUDE.md)
-
-## License
-
-[MIT](LICENSE)
+See the [product specification](docs/SPEC.md), [speaker matching experiments](docs/SPEAKER_IDENTIFICATION_EXPERIMENTS.md), and [system audio diagnostics](docs/SYSTEM_AUDIO_CAPTURE_EXPERIMENTS.md).

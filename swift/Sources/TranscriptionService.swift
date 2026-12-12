@@ -19,9 +19,10 @@ struct RawTranscriptionResult {
     let rawText: String
 }
 
-class TranscriptionService {
+actor TranscriptionService {
     private var whisperKit: WhisperKit?
     private(set) var diarizer: OfflineDiarizerManager?
+    private var preparingDiarizer: Task<Void, Error>?
     private var currentModelId: String = ""
 
     /// Ensure the diarizer is loaded (without loading WhisperKit). Used by
@@ -29,11 +30,20 @@ class TranscriptionService {
     /// transcription.
     func prepareDiarizer() async throws -> OfflineDiarizerManager {
         if let existing = diarizer { return existing }
-        let diaConfig = OfflineDiarizerConfig()
-        let dia = OfflineDiarizerManager(config: diaConfig)
-        try await dia.prepareModels()
-        diarizer = dia
-        return dia
+        if let preparingDiarizer {
+            try await preparingDiarizer.value
+        } else {
+            let task = Task {
+                let manager = OfflineDiarizerManager(config: OfflineDiarizerConfig())
+                try await manager.prepareModels()
+                diarizer = manager
+            }
+            preparingDiarizer = task
+            defer { preparingDiarizer = nil }
+            try await task.value
+        }
+        guard let diarizer else { throw TranscriptionError.modelNotLoaded }
+        return diarizer
     }
 
     // MARK: - Setup
@@ -66,13 +76,6 @@ class TranscriptionService {
             )
             whisperKit = try await WhisperKit(config)
             currentModelId = modelId
-        }
-
-        if diarizer == nil {
-            statusCallback?("Loading diarizer...")
-            let diaConfig = OfflineDiarizerConfig()
-            diarizer = OfflineDiarizerManager(config: diaConfig)
-            try await diarizer?.prepareModels()
         }
     }
 
@@ -158,17 +161,10 @@ class TranscriptionService {
         )
 
         NSLog("[TranscriptionService] WhisperKit returned \(whisperResults.count) result(s)")
-        if let first = whisperResults.first {
-            NSLog("[TranscriptionService] Segments: \(first.segments.count)")
-        }
-
-        guard let result = whisperResults.first, !result.segments.isEmpty else {
-            NSLog("[TranscriptionService] ERROR: No results or empty segments")
-            throw TranscriptionError.noResults
-        }
-
-        let rawText = result.segments.map { cleanWhisperText($0.text) }.filter { !$0.isEmpty }.joined(separator: " ")
-        return RawTranscriptionResult(segments: result.segments, rawText: rawText)
+        let segments = whisperResults.flatMap(\.segments)
+        let rawText = segments.map { cleanWhisperText($0.text) }.filter { !$0.isEmpty }.joined(separator: " ")
+        guard !rawText.isEmpty else { throw TranscriptionError.noResults }
+        return RawTranscriptionResult(segments: segments, rawText: rawText)
     }
 
     // MARK: - Phase 2: Diarization + Speaker Matching
@@ -181,34 +177,22 @@ class TranscriptionService {
         peopleStore: PeopleStore,
         progressCallback: ((String) -> Void)? = nil
     ) async throws -> MeetingTranscriptionResult {
-        // Ensure diarizer is loaded (may already be from Phase 1)
-        if diarizer == nil {
-            progressCallback?("Loading diarizer...")
-            _ = try await prepareDiarizer()
-        }
-
-        // Step 1: Diarize with FluidAudio
+        if diarizer == nil { progressCallback?("Loading diarizer...") }
+        let manager = try await prepareDiarizer()
         progressCallback?("Identifying speakers...")
-        var diarizedSegments: [DiarizedSegment] = []
-        var speakerDB: [String: [Float]] = [:]
-
-        if let diarizer = diarizer {
-            do {
-                let diaResult = try await diarizer.process(audioURL)
-                diarizedSegments = diaResult.segments.map { seg in
-                    DiarizedSegment(
-                        speakerId: seg.speakerId,
-                        startTime: seg.startTimeSeconds,
-                        endTime: seg.endTimeSeconds,
-                        embedding: seg.embedding,
-                        qualityScore: seg.qualityScore
-                    )
-                }
-                speakerDB = diaResult.speakerDatabase ?? [:]
-            } catch {
-                print("Diarization failed: \(error). Continuing without speaker labels.")
-            }
+        let result = try await manager.process(audioURL)
+        let diarizedSegments = result.segments.filter {
+            $0.startTimeSeconds.isFinite && $0.endTimeSeconds.isFinite && $0.endTimeSeconds > $0.startTimeSeconds
+        }.map { seg in
+            DiarizedSegment(
+                speakerId: seg.speakerId,
+                startTime: seg.startTimeSeconds,
+                endTime: seg.endTimeSeconds,
+                embedding: seg.embedding,
+                qualityScore: seg.qualityScore
+            )
         }
+        let speakerDB = result.speakerDatabase ?? [:]
 
         // Step 2: Merge transcription with diarization
         progressCallback?("Matching speakers...")
@@ -232,7 +216,7 @@ class TranscriptionService {
 
         let uniqueSpeakers = Set(mergedSegments.map(\.speakerLabel))
         var candidates: [SpeakerCandidate] = []
-        for label in uniqueSpeakers {
+        for label in uniqueSpeakers.sorted() {
             let spkId = label.replacingOccurrences(of: "Speaker ", with: "")
             let speakerSegs = diarizedSegments.filter { $0.speakerId == spkId }
 
@@ -346,7 +330,7 @@ class TranscriptionService {
                 endTime: Double(seg.endTime),
                 text: seg.text,
                 speaker: speakerNameMap[seg.speakerLabel] ?? seg.speakerLabel,
-                personID: nil
+                personID: speakerToMatch[seg.speakerLabel]?.person.id
             )
         }
 
@@ -368,8 +352,9 @@ class TranscriptionService {
         let merged = collapseConsecutiveSameSpeaker(segments)
         return merged.compactMap { seg in
             guard !seg.text.isEmpty else { return nil }
-            let m = Int(seg.startTime) / 60
-            let s = Int(seg.startTime) % 60
+            let seconds = Int(exactly: seg.startTime.rounded(.towardZero)) ?? 0
+            let m = seconds / 60
+            let s = seconds % 60
             return "[\(seg.speaker)] [\(String(format: "%02d:%02d", m, s))]\n\(seg.text)"
         }.joined(separator: "\n\n")
     }
@@ -547,53 +532,6 @@ class TranscriptionService {
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Merge consecutive segments sharing the same speaker when their gap is
-    /// short (<= 5s). Keeps the output less "jumpy" for short utterances
-    /// ("Yep.", "Okay.", "Right."). Preserves first segment's start and the
-    /// last segment's end; joins text with spaces.
-    private func mergeConsecutiveSameSpeaker(_ segments: [MergedSegment], maxGap: Float = 5.0) -> [MergedSegment] {
-        guard !segments.isEmpty else { return segments }
-        var out: [MergedSegment] = []
-        for seg in segments {
-            let text = cleanWhisperText(seg.text)
-            guard !text.isEmpty else { continue }
-            if let last = out.last,
-               last.speakerLabel == seg.speakerLabel,
-               (seg.startTime - last.endTime) <= maxGap {
-                // Merge: keep last's startTime + speaker, extend end, join text
-                let combined = MergedSegment(
-                    startTime: last.startTime,
-                    endTime: seg.endTime,
-                    text: last.text + " " + text,
-                    speakerLabel: last.speakerLabel
-                )
-                out.removeLast()
-                out.append(combined)
-            } else {
-                out.append(MergedSegment(
-                    startTime: seg.startTime,
-                    endTime: seg.endTime,
-                    text: text,
-                    speakerLabel: seg.speakerLabel
-                ))
-            }
-        }
-        return out
-    }
-
-    /// Format: [Speaker Name] [MM:SS]\nText
-    private func formatTranscript(_ segments: [MergedSegment], speakerNames: [String: String]) -> String {
-        let merged = mergeConsecutiveSameSpeaker(segments)
-        return merged.compactMap { seg in
-            let name = speakerNames[seg.speakerLabel] ?? seg.speakerLabel
-            // Text was already cleaned in mergeConsecutiveSameSpeaker
-            guard !seg.text.isEmpty else { return nil }
-            let m = Int(seg.startTime) / 60
-            let s = Int(seg.startTime) % 60
-            return "[\(name)] [\(String(format: "%02d:%02d", m, s))]\n\(seg.text)"
-        }.joined(separator: "\n\n")
-    }
-
     // MARK: - Available Models
 
     static let availableModels: [(id: String, name: String, size: String)] = [
@@ -618,24 +556,11 @@ class TranscriptionService {
 
         let lower = trimmed.lowercased()
 
-        // If it's already a single 2-letter ISO code, use it
-        if lower.count == 2, nameToCode.values.contains(lower) { return lower }
-
-        // Count how many known languages appear in the input
-        let matches = nameToCode.filter { lower.contains($0.key) || lower.contains($0.value) }
-
-        if matches.count == 1 {
-            // Exactly one language mentioned → use it
-            return matches.first!.value
-        } else if matches.count > 1 {
-            // Multiple languages → auto-detect is better than guessing
-            NSLog("[TranscriptionService] Multiple languages detected, using auto-detect")
-            return nil
-        }
-
-        // No match → auto-detect
-        NSLog("[TranscriptionService] Unrecognized language, using auto-detect")
-        return nil
+        let tokens = Set(lower.split(whereSeparator: { !$0.isLetter }).map(String.init))
+        let codes = Set(nameToCode.compactMap { name, code in
+            tokens.contains(name) || tokens.contains(code) ? code : nil
+        })
+        return codes.count == 1 ? codes.first : nil
     }
 
     private static let nameToCode: [String: String] = [
@@ -647,17 +572,6 @@ class TranscriptionService {
         "greek": "el", "hebrew": "he", "hungarian": "hu", "romanian": "ro",
         "ukrainian": "uk", "thai": "th", "vietnamese": "vi", "indonesian": "id",
     ]
-
-    // MARK: - Math Utilities
-
-    private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count, !a.isEmpty else { return 0 }
-        let dot = zip(a, b).reduce(Float(0)) { $0 + $1.0 * $1.1 }
-        let normA = sqrt(a.reduce(Float(0)) { $0 + $1 * $1 })
-        let normB = sqrt(b.reduce(Float(0)) { $0 + $1 * $1 })
-        guard normA > 0, normB > 0 else { return 0 }
-        return dot / (normA * normB)
-    }
 
     enum TranscriptionError: LocalizedError {
         case modelNotLoaded

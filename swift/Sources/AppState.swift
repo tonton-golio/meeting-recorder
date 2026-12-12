@@ -42,7 +42,16 @@ class AppState: ObservableObject {
     @Published var recoveredCount = 0
 
     // Window
-    @Published var isWindowOpen = false
+    var showMainWindow: () -> Void = {}
+    @Published private(set) var isStarting = false
+    @Published private var stopTask: Task<Void, Never>?
+    @Published private(set) var isTranscribing = false
+    @Published private(set) var isReassigning = false
+    var isStopping: Bool { stopTask != nil }
+    var isBusy: Bool { isStarting || isStopping || isTranscribing || isReassigning }
+    var selectionLocked: Bool { isRecording || isBusy }
+    @Published var operationError: String?
+
     @Published var showSettings = false
     @Published var showPeople = false
     @Published var showOnboarding = false
@@ -53,7 +62,11 @@ class AppState: ObservableObject {
 
     // Stores & Services
     let recordingStore = RecordingStore()
-    let peopleStore = PeopleStore()
+    let peopleStore: PeopleStore
+
+    init(peopleStore: PeopleStore? = nil) {
+        self.peopleStore = peopleStore ?? PeopleStore()
+    }
     let transcriptionService = TranscriptionService()
 
     var selectedRecording: RecordingEntry? {
@@ -85,7 +98,8 @@ class AppState: ObservableObject {
         let expectedModifiers = NSEvent.ModifierFlags(rawValue: Preferences.shared.hotkeyModifiers)
         globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let pressed = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard event.keyCode == expectedKeyCode, pressed.contains(expectedModifiers) else { return }
+            guard !event.isARepeat, event.keyCode == expectedKeyCode,
+                  pressed.intersection([.command, .control, .option, .shift]) == expectedModifiers else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.isRecording {
@@ -142,6 +156,7 @@ class AppState: ObservableObject {
             diskSpaceContinuation = nil
             pending.resume(returning: false)
         }
+        showMainWindow()
         showDiskSpaceAlert = true
         return await withCheckedContinuation { continuation in
             diskSpaceContinuation = continuation
@@ -163,50 +178,32 @@ class AppState: ObservableObject {
     // MARK: - Recording Lifecycle
 
     func startRecording() {
-        // Microphone permission pre-flight
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                Task { @MainActor in
-                    if granted {
-                        self?.startRecordingAfterPermission()
-                    } else {
-                        self?.showMicPermissionAlert = true
-                    }
-                }
-            }
-            return
-        case .denied, .restricted:
-            showMicPermissionAlert = true
-            return
-        case .authorized:
-            break
-        @unknown default:
-            break
-        }
-
-        startRecordingAfterPermission()
-    }
-
-    private func startRecordingAfterPermission() {
+        guard !selectionLocked, !showOnboarding, !showPeople, !showSettings,
+              !recordingStore.isReadOnly else { return }
+        isStarting = true
         Task {
-            let ok = await checkDiskSpaceForRecording()
-            guard ok else { return }
+            defer { isStarting = false }
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                showMainWindow()
+                showMicPermissionAlert = true
+                return
+            }
+            guard await checkDiskSpaceForRecording() else { return }
             beginRecording()
         }
     }
 
     private func beginRecording() {
-        transcript = ""
-        pendingSpeakers = []
-        skippedSpeakers = []
-        transcribeStep = .pending
-        saveStep = .pending
-        statusMessage = ""
-        micOnlyRecording = false
-
         do {
-            try recorder.start()
+            player.stop()
+            let id = try recorder.start()
+            transcript = ""
+            pendingSpeakers = []
+            skippedSpeakers = []
+            transcribeStep = .pending
+            saveStep = .pending
+            statusMessage = ""
+            micOnlyRecording = false
             isRecording = true
             elapsedString = "00:00"
             elapsedSeconds = 0
@@ -214,8 +211,8 @@ class AppState: ObservableObject {
 
             let title = "Recording \(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short))"
             let entry = RecordingEntry(
-                id: recorder.recordingID ?? "",
-                filename: (recorder.recordingID ?? "") + ".wav",
+                id: id,
+                filename: id + ".wav",
                 date: Date(),
                 duration: 0,
                 title: title,
@@ -223,9 +220,11 @@ class AppState: ObservableObject {
                 transcript: nil
             )
             recordingStore.add(entry)
+            recordingStore.flush()
             selectedRecordingID = entry.id
         } catch {
-            statusMessage = "Recording error: \(error.localizedDescription)"
+            showMainWindow()
+            operationError = "Recording error: \(error.localizedDescription)"
         }
     }
 
@@ -236,33 +235,39 @@ class AppState: ObservableObject {
     }
 
     func stopRecording() {
+        guard isRecording, !isStopping else { return }
         Task { await stopRecordingAndWait(autoTranscribe: Preferences.shared.autoTranscribe) }
     }
 
-    /// Stop recording and await final WAV write. Safe to call from quit handlers.
-    /// When `autoTranscribe` is false, the transcribe chain is skipped (used on app quit).
+    /// Stop once, even when Quit arrives while the final mix is being written.
     func stopRecordingAndWait(autoTranscribe: Bool = false) async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
+        guard isRecording else { return }
         stopDisplayTimer()
+        let task = Task { await finishRecording() }
+        stopTask = task
+        await task.value
+        stopTask = nil
         isRecording = false
+        if autoTranscribe, selectedRecording?.status == "recorded" {
+            sendNotification(title: "Meeting Recorder", body: "Recording stopped. Transcribing...")
+            await runTranscribe()
+        }
+    }
 
+    private func finishRecording() async {
         do {
             let result = try await recorder.stop()
             recordingDuration = result.duration
-            recordingStore.update(id: result.id, status: "recorded", duration: result.duration)
-            selectedRecordingID = result.id
-
-            // Latch mic-only flag so RecordingDetailView can show "Mic only" tag
-            if recorder.systemAudioWarning != nil && Preferences.shared.captureSystemAudio {
-                micOnlyRecording = true
-            }
-
-            if autoTranscribe {
-                sendNotification(title: "Meeting Recorder", body: "Recording stopped. Transcribing...")
-                await runTranscribe()
-            }
+            micOnlyRecording = result.micOnly
+            recordingStore.update(id: result.id, status: "recorded", duration: result.duration, micOnly: result.micOnly)
+            recordingStore.flush()
         } catch {
-            statusMessage = "Stop error: \(error.localizedDescription)"
-            NSLog("[AppState] stopRecording error: \(error)")
+            operationError = "Could not finish recording: \(error.localizedDescription)"
+            showMainWindow()
         }
     }
 
@@ -283,7 +288,7 @@ class AppState: ObservableObject {
 
     /// Format elapsed seconds as MM:SS, or H:MM:SS past 1h.
     static func formatElapsed(_ secs: TimeInterval) -> String {
-        let total = Int(secs)
+        let total = max(0, Int(exactly: secs.rounded(.towardZero)) ?? 0)
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60
@@ -301,7 +306,10 @@ class AppState: ObservableObject {
     // MARK: - Selection
 
     func selectRecording(_ entry: RecordingEntry) {
+        guard !selectionLocked, selectedRecordingID != entry.id else { return }
         player.stop()
+        pendingContamination = nil
+        micOnlyRecording = entry.micOnly ?? false
         selectedRecordingID = entry.id
         transcript = entry.transcript ?? ""
         recordingDuration = entry.duration
@@ -312,14 +320,19 @@ class AppState: ObservableObject {
             transcribeStep = entry.transcript != nil ? .done : .pending
         }
         saveStep = entry.status == "saved" ? .done : .pending
-        statusMessage = entry.status == "transcribed_raw" ? "Diarization pending — click Complete Transcription" : ""
+        statusMessage = entry.status == "transcribed_raw"
+            ? (entry.rawSegmentsJSON == nil ? "Re-transcribe to identify speakers" : "Diarization pending") : ""
         pendingSpeakers = []
         skippedSpeakers = []
     }
 
     func renameRecording(_ entry: RecordingEntry, to newTitle: String) {
         recordingStore.rename(id: entry.id, to: newTitle)
-        markDirty()
+        if entry.id == selectedRecordingID {
+            markDirty()
+        } else if entry.status == "saved" {
+            recordingStore.update(id: entry.id, status: "transcribed")
+        }
     }
 
     /// Set transcription language for a specific recording. Pass nil to clear (use global default).
@@ -330,34 +343,39 @@ class AppState: ObservableObject {
     // MARK: - Deletion
 
     func deleteAudioFile(_ entry: RecordingEntry) {
+        guard !selectionLocked else { return }
         player.stop()
         recordingStore.deleteAudioFile(for: entry)
     }
 
     func removeRecording(_ entry: RecordingEntry) {
+        guard !selectionLocked else { return }
         player.stop()
         recordingStore.remove(entry)
-        if selectedRecordingID == entry.id { selectedRecordingID = nil }
+        if selectedRecordingID == entry.id, selectedRecording == nil {
+            selectedRecordingID = nil
+            pendingSpeakers = []
+            skippedSpeakers = []
+            transcript = ""
+        }
     }
 
     // MARK: - Pipeline
 
-    /// Guard against concurrent transcriptions if the user taps Re-transcribe mid-run.
-    private var isTranscribing = false
 
     func runTranscribe() async {
-        guard !isTranscribing else { return }
+        guard !selectionLocked else { return }
         guard let rec = selectedRecording else { return }
         guard let audioURL = recordingStore.audioURL(for: rec) else {
             statusMessage = "Audio file not found"
             return
         }
 
-        let ok = await checkDiskSpaceForModelDownload()
-        guard ok else { return }
-
         isTranscribing = true
         defer { isTranscribing = false }
+        guard await checkDiskSpaceForModelDownload() else { return }
+        pendingSpeakers = []
+        saveStep = .pending
 
         transcribeStep = .running
         statusMessage = "Loading models..."
@@ -367,11 +385,15 @@ class AppState: ObservableObject {
 
         do {
             let progressCb: (String) -> Void = { [weak self] progress in
-                Task { @MainActor in self?.statusMessage = progress }
+                Task { @MainActor in
+                    guard let self, self.transcribeStep == .running, self.selectedRecordingID == rec.id else { return }
+                    self.statusMessage = progress
+                }
             }
             let downloadCb: (Double) -> Void = { [weak self] fraction in
                 Task { @MainActor in
-                    self?.modelDownloadProgress = fraction >= 1.0 ? nil : fraction
+                    guard let self, self.transcribeStep == .running, self.selectedRecordingID == rec.id else { return }
+                    self.modelDownloadProgress = fraction >= 1.0 || !fraction.isFinite ? nil : max(0, fraction)
                 }
             }
 
@@ -395,8 +417,12 @@ class AppState: ObservableObject {
                 id: rec.id,
                 transcript: rawText,
                 status: "transcribed_raw",
-                rawSegmentsJSON: .some(segmentsJSON)
+                rawSegmentsJSON: .some(segmentsJSON),
+                unresolvedSpeakersJSON: .some(nil),
+                mergedSegmentsJSON: .some(nil)
             )
+            recordingStore.flush()
+            transcript = rawText
 
             modelDownloadProgress = nil
 
@@ -424,17 +450,14 @@ class AppState: ObservableObject {
 
             // Auto-save only if no speakers need confirmation
             if Preferences.shared.autoSave && pendingSpeakers.isEmpty {
-                await runSave()
+                runSave()
             }
         } catch {
             transcribeStep = .failed
             statusMessage = error.localizedDescription
             modelDownloadProgress = nil
-            // If we have a raw transcript (Phase 1 succeeded), keep it as transcribed_raw
-            if let current = recordingStore.recording(for: rec.id), current.status == "transcribed_raw" {
-                // Don't regress — keep the checkpoint
-            } else {
-                recordingStore.update(id: rec.id, status: "recorded")
+            if recordingStore.recording(for: rec.id)?.status != "transcribed_raw" {
+                recordingStore.update(id: rec.id, status: rec.status)
             }
             NSLog("[AppState] Transcription FAILED: \(error)")
         }
@@ -443,7 +466,7 @@ class AppState: ObservableObject {
     /// Resume diarization for a recording that completed WhisperKit but crashed before
     /// diarization finished. Deserializes the stored segments and runs only Phase 2.
     func completeDiarization() async {
-        guard !isTranscribing else { return }
+        guard !selectionLocked else { return }
         guard let rec = selectedRecording else { return }
         guard let audioURL = recordingStore.audioURL(for: rec) else {
             statusMessage = "Audio file not found — cannot complete diarization"
@@ -451,7 +474,7 @@ class AppState: ObservableObject {
         }
         guard let json = rec.rawSegmentsJSON,
               let data = json.data(using: .utf8),
-              let segments = try? JSONDecoder().decode([TranscriptionSegment].self, from: data) else {
+              let segments = try? JSONDecoder().decode([TranscriptionSegment].self, from: data), !segments.isEmpty else {
             statusMessage = "Stored segments not found — re-transcribe instead"
             return
         }
@@ -469,7 +492,10 @@ class AppState: ObservableObject {
                 whisperSegments: segments,
                 peopleStore: peopleStore,
                 progressCallback: { [weak self] progress in
-                    Task { @MainActor in self?.statusMessage = progress }
+                    Task { @MainActor in
+                        guard let self, self.transcribeStep == .running, self.selectedRecordingID == rec.id else { return }
+                        self.statusMessage = progress
+                    }
                 }
             )
 
@@ -488,7 +514,7 @@ class AppState: ObservableObject {
             persistUnresolvedSpeakers(for: rec.id)
 
             if Preferences.shared.autoSave && pendingSpeakers.isEmpty {
-                await runSave()
+                runSave()
             }
         } catch {
             transcribeStep = .failed
@@ -498,8 +524,9 @@ class AppState: ObservableObject {
         }
     }
 
-    func runSave() async {
-        guard let rec = selectedRecording else { return }
+    func runSave() {
+        guard let rec = selectedRecording, !transcript.isEmpty, transcribeStep != .running else { return }
+        statusMessage = ""
         saveStep = .running
 
         do {
@@ -510,10 +537,13 @@ class AppState: ObservableObject {
                 recordingID: rec.id,
                 duration: recordingDuration,
                 speakers: speakers,
-                notes: rec.notes
+                notes: rec.notes,
+                date: rec.date
             )
             saveStep = .done
-            recordingStore.update(id: rec.id, status: "saved")
+            if rec.status != "transcribed_raw" {
+                recordingStore.update(id: rec.id, status: "saved")
+            }
             sendNotification(title: "Meeting Recorder", body: "Saved: \(URL(fileURLWithPath: path).lastPathComponent)")
         } catch {
             saveStep = .failed
@@ -529,29 +559,9 @@ class AppState: ObservableObject {
 
     // MARK: - Speaker Confirmation
 
-    /// Confirm a high-confidence match. Always adds a voice sample to improve future recognition.
     func confirmSpeaker(_ speaker: DetectedSpeaker) {
-        guard let rec = selectedRecording,
-              let person = speaker.matchedPerson else { return }
-        let audioURL = URL(fileURLWithPath: Preferences.shared.recordingsPath)
-            .appendingPathComponent(rec.filename)
-
-        Task {
-            await peopleStore.addSample(
-                to: person,
-                audioURL: audioURL,
-                startTime: speaker.sampleStartTime,
-                endTime: speaker.sampleEndTime,
-                embedding: speaker.embedding,
-                qualityScore: speaker.sampleQuality,
-                captureSource: speaker.captureSource
-            )
-        }
-
-        // Name is already correct in transcript
-        pendingSpeakers.removeAll { $0.id == speaker.id }
-        persistUnresolvedSpeakers(for: rec.id)
-        checkAutoSave()
+        guard let person = speaker.matchedPerson else { return }
+        commitSpeakerToPerson(speaker, person: person)
     }
 
     /// Confirm all high-confidence matches in one click.
@@ -585,7 +595,7 @@ class AppState: ObservableObject {
     }
 
     private func commitSpeakerToPerson(_ speaker: DetectedSpeaker, person: Person) {
-        guard let rec = selectedRecording else { return }
+        guard let rec = selectedRecording, pendingSpeakers.contains(where: { $0.id == speaker.id }) else { return }
         let audioURL = URL(fileURLWithPath: Preferences.shared.recordingsPath)
             .appendingPathComponent(rec.filename)
 
@@ -601,23 +611,12 @@ class AppState: ObservableObject {
             )
         }
 
-        // Update transcript with the person's name
-        transcript = transcript.replacingOccurrences(
-            of: "[\(speaker.assignedName)]",
-            with: "[\(person.name)]"
-        )
-        if let id = selectedRecordingID {
-            recordingStore.update(id: id, transcript: transcript)
-        }
-        pendingSpeakers.removeAll { $0.id == speaker.id }
-        persistUnresolvedSpeakers(for: rec.id)
-        markDirty()
-        checkAutoSave()
+        resolve(speaker, as: person.name, personID: person.id, recording: rec)
     }
 
     /// Create a new person from this speaker. Adds a voice sample.
     func saveSpeakerAsNewPerson(_ speaker: DetectedSpeaker, name: String) {
-        guard let rec = selectedRecording else { return }
+        guard let rec = selectedRecording, pendingSpeakers.contains(where: { $0.id == speaker.id }) else { return }
         let audioURL = URL(fileURLWithPath: Preferences.shared.recordingsPath)
             .appendingPathComponent(rec.filename)
 
@@ -633,17 +632,29 @@ class AppState: ObservableObject {
             )
         }
 
-        // Update transcript with the real name
-        transcript = transcript.replacingOccurrences(
-            of: "[\(speaker.assignedName)]",
-            with: "[\(name)]"
-        )
-        if let id = selectedRecordingID {
-            recordingStore.update(id: id, transcript: transcript)
+        resolve(speaker, as: name, personID: nil, recording: rec)
+    }
+
+    /// Keep the displayed segments and exported text in sync, including after re-matching.
+    private func resolve(_ speaker: DetectedSpeaker, as name: String, personID: UUID?, recording: RecordingEntry) {
+        if var segments = loadPersistedSegments(for: recording), !segments.isEmpty {
+            for i in segments.indices where segments[i].speaker == speaker.assignedName {
+                segments[i].speaker = name
+                segments[i].personID = personID
+            }
+            transcript = TranscriptionService.formatTranscriptText(from: segments)
+            recordingStore.update(id: recording.id, transcript: transcript,
+                                  mergedSegmentsJSON: .some(encodePersistedSegments(segments)))
+        } else {
+            let header = "[\(speaker.assignedName)] ["
+            transcript = transcript.components(separatedBy: "\n").map { line in
+                line.hasPrefix(header) ? "[\(name)] [" + line.dropFirst(header.count) : line
+            }.joined(separator: "\n")
+            recordingStore.update(id: recording.id, transcript: transcript)
         }
         pendingSpeakers.removeAll { $0.id == speaker.id }
-        persistUnresolvedSpeakers(for: rec.id)
-        markDirty()
+        persistUnresolvedSpeakers(for: recording.id)
+        if speaker.assignedName != name { markDirty() }
         checkAutoSave()
     }
 
@@ -739,9 +750,8 @@ class AppState: ObservableObject {
     }
 
     private func checkAutoSave() {
-        guard let rec = selectedRecording else { return }
         if Preferences.shared.autoSave && pendingSpeakers.isEmpty {
-            Task { await runSave() }
+            runSave()
         }
     }
 
@@ -786,7 +796,9 @@ class AppState: ObservableObject {
     /// extracts an audio sample and adds it to the Person's voice profile so
     /// the matcher learns from the correction.
     func reassignSegments(_ indices: Set<Int>, to target: SegmentReassignTarget) async {
-        guard let rec = selectedRecording else { return }
+        guard !selectionLocked, let rec = selectedRecording else { return }
+        isReassigning = true
+        defer { isReassigning = false }
         guard var segments = loadPersistedSegments(for: rec), !segments.isEmpty else { return }
 
         let touched = indices.compactMap { idx -> PersistedSegment? in
@@ -794,8 +806,10 @@ class AppState: ObservableObject {
         }
         guard !touched.isEmpty else { return }
 
-        let learnStart = touched.map(\.startTime).min() ?? 0
-        let learnEnd = touched.map(\.endTime).max() ?? 0
+        // A span across non-contiguous selections may include unrelated speakers.
+        guard let sample = touched.max(by: { $0.endTime - $0.startTime < $1.endTime - $1.startTime }) else { return }
+        let learnStart = sample.startTime
+        let learnEnd = min(sample.endTime, learnStart + 15)
         let audioURL = URL(fileURLWithPath: Preferences.shared.recordingsPath)
             .appendingPathComponent(rec.filename)
 
@@ -880,11 +894,29 @@ class AppState: ObservableObject {
         return ordered
     }
 
-    /// Drop the per-segment snapshot. Called from RecordingDetailView when the
-    /// user manually edits the transcript text — segment timings can no longer
-    /// be trusted to match the new text, so we hide the reassignment UI.
-    func invalidateSegmentSnapshot(for recordingID: String) {
-        recordingStore.update(id: recordingID, mergedSegmentsJSON: .some(nil))
+    func editTranscript(_ text: String, for id: String) {
+        guard id == selectedRecordingID, text != transcript, !selectionLocked else { return }
+        transcript = text
+        recordingStore.update(id: id, transcript: text, mergedSegmentsJSON: .some(nil))
+        markDirty()
+    }
+
+    func switchLibrary(to path: String) {
+        let directory = (path as NSString).expandingTildeInPath
+        guard !selectionLocked, directory != Preferences.shared.recordingsPath else { return }
+        guard directory.hasPrefix("/") else {
+            operationError = "Choose an absolute path for recordings."
+            return
+        }
+        guard recordingStore.isReadOnly || recordingStore.flush() else { return }
+        player.stop()
+        selectedRecordingID = nil
+        transcript = ""
+        pendingSpeakers = []
+        skippedSpeakers = []
+        Preferences.shared.recordingsPath = directory
+        recordingStore.load()
+        recoveredCount = recordingStore.recoverInterruptedRecordings()
     }
 
     // MARK: - Dirty Tracking
@@ -892,10 +924,14 @@ class AppState: ObservableObject {
     /// Reset saveStep to .pending when the user modifies content after a save.
     func markDirty() {
         if saveStep == .done { saveStep = .pending }
+        if let rec = selectedRecording, rec.status == "saved" {
+            recordingStore.update(id: rec.id, status: "transcribed")
+        }
     }
 
     /// Update notes for the selected recording with debounced persistence.
     func updateNotes(_ entry: RecordingEntry, to notes: String) {
+        guard entry.id == selectedRecordingID else { return }
         let value: String? = notes.isEmpty ? nil : notes
         recordingStore.update(id: entry.id, notes: .some(value))
         markDirty()
@@ -912,7 +948,7 @@ class AppState: ObservableObject {
             content.body = body
             content.sound = .default
             let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            center.add(request)
+            UNUserNotificationCenter.current().add(request)
         }
     }
 

@@ -69,7 +69,7 @@ struct SpeakerConfirmationRow: View {
 
     @State private var showingAlternatives = false
     @State private var newName = ""
-    @State private var snippetPlayer: SpeakerSnippetPlayer?
+    @StateObject private var snippetPlayer = SpeakerSnippetPlayer()
 
     /// Show an inline warning when the typed name already exists so
     /// confirming a speaker doesn't silently create a duplicate person.
@@ -144,24 +144,23 @@ struct SpeakerConfirmationRow: View {
     private var snippetButton: some View {
         if let url = snippetAudioURL {
             Button {
-                if snippetPlayer?.isPlaying == true {
-                    snippetPlayer?.stop()
+                if snippetPlayer.isPlaying {
+                    snippetPlayer.stop()
                 } else {
-                    let player = SpeakerSnippetPlayer()
-                    player.play(
+                    snippetPlayer.play(
                         url: url,
                         startSeconds: speaker.sampleStartTime,
                         endSeconds: min(speaker.sampleStartTime + 5, speaker.sampleEndTime)
                     )
-                    snippetPlayer = player
                 }
             } label: {
-                Image(systemName: snippetPlayer?.isPlaying == true ? "stop.circle" : "play.circle")
+                Image(systemName: snippetPlayer.isPlaying ? "stop.circle" : "play.circle")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .symbolRenderingMode(.hierarchical)
             }
             .buttonStyle(.plain)
+            .onDisappear { snippetPlayer.stop() }
             .help("Play 5-second voice sample")
         }
     }
@@ -176,7 +175,7 @@ struct SpeakerConfirmationRow: View {
     private var highConfidenceRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(speaker.assignedName)
+                Text(speaker.matchedPerson?.name ?? speaker.assignedName)
                     .font(.callout.weight(.medium))
 
                 Button("Confirm") { onConfirm() }
@@ -346,13 +345,14 @@ final class SpeakerSnippetPlayer: ObservableObject {
             let p = try AVAudioPlayer(contentsOf: url)
             p.prepareToPlay()
             p.currentTime = max(0, startSeconds)
-            p.play()
+            guard p.play() else { return }
             player = p
             isPlaying = true
             let duration = max(0.5, endSeconds - startSeconds)
             stopTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(duration))
-                await MainActor.run { self?.stop() }
+                guard !Task.isCancelled else { return }
+                self?.stop()
             }
         } catch {
             NSLog("[SpeakerSnippetPlayer] failed: \(error)")

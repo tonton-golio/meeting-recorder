@@ -12,7 +12,7 @@ struct SettingsSheet: View {
     @AppStorage("captureSystemAudio") private var captureSystemAudio = true
     @AppStorage("voiceProcessingEnabled") private var voiceProcessingEnabled = false
     @AppStorage("meetingsPath") private var meetingsPath = ""
-    @AppStorage("recordingsPath") private var recordingsPath = ""
+    @State private var recordingsPath = ""
     @AppStorage("peoplePagesPath") private var peoplePagesPath = ""
     @AppStorage("retentionDays") private var retentionDays = 0
     @AppStorage("retentionMode") private var retentionMode = "audio"
@@ -46,7 +46,7 @@ struct SettingsSheet: View {
                     // Transcription Model
                     section("Transcription Model") {
                         Picker("Whisper model", selection: $whisperModel) {
-                            Text("Select a model...").tag("")
+                            Text("Default (Large v3)").tag("")
                             ForEach(TranscriptionService.availableModels, id: \.id) { model in
                                 Text("\(model.name) (\(model.size))").tag(model.id)
                             }
@@ -104,7 +104,7 @@ struct SettingsSheet: View {
 
                         Toggle("Cancel speaker echo (for speaker-on meetings)", isOn: $voiceProcessingEnabled)
                             .onChange(of: voiceProcessingEnabled) { _, val in Preferences.shared.voiceProcessingEnabled = val }
-                        Text("Routes the mic through Apple's voice-processing engine (echo cancellation + noise suppression). Use this when you're on a call without headphones so the remote participants' voices don't bleed back into your mic recording. Off by default — has no effect when you're using headphones.")
+                        Text("Routes the mic through Apple's voice-processing engine (echo cancellation + noise suppression). Use this when you're on a call without headphones so the remote participants' voices don't bleed back into your mic recording. Off by default.")
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
                     }
@@ -154,9 +154,10 @@ struct SettingsSheet: View {
 
                     // Storage
                     section("Storage") {
-                        pathField("Recordings", path: $recordingsPath) {
-                            Preferences.shared.recordingsPath = recordingsPath
-                        }
+                        pathField("Recordings", path: $recordingsPath) {}
+                            .disabled(appState.selectionLocked)
+                        Text("Choose a dedicated folder. Changing folders switches libraries without moving files.")
+                            .font(.caption).foregroundStyle(.secondary)
                         pathField("Notes output", path: $meetingsPath) {
                             Preferences.shared.meetingsPath = meetingsPath
                         }
@@ -216,6 +217,7 @@ struct SettingsSheet: View {
         }
         .frame(width: 440, height: 520)
         .font(.system(size: 13))
+        .onDisappear { appState.switchLibrary(to: recordingsPath) }
         .onAppear {
             if meetingsPath.isEmpty { meetingsPath = Preferences.shared.meetingsPath }
             if recordingsPath.isEmpty { recordingsPath = Preferences.shared.recordingsPath }
@@ -243,6 +245,7 @@ struct SettingsSheet: View {
 
     private func field(_ label: String, help: String = "", @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.callout.weight(.medium))
             content()
             if !help.isEmpty {
                 Text(help)

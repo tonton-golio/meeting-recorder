@@ -1,6 +1,39 @@
 import SwiftUI
 
-struct MenuBarPanelView: View {
+struct NotchView: View {
+    @ObservedObject var state: AppState
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: toggle) {
+                HStack(spacing: 8) {
+                    Image(systemName: state.isRecording ? "record.circle.fill" : "mic.fill")
+                        .foregroundStyle(state.isRecording ? Color.red : Color.white)
+                    Text(state.isRecording ? state.elapsedString : "Meeting Recorder")
+                        .font(.caption.weight(.medium)).monospacedDigit()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.7))
+                }
+                .foregroundStyle(.white)
+                .frame(width: 174, height: 26)
+                .background(.black, in: UnevenRoundedRectangle(bottomLeadingRadius: 14, bottomTrailingRadius: 14))
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Close recording controls" : "Show recording controls")
+
+            if expanded {
+                NotchPanelView(state: state)
+                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.top, 5)
+            }
+        }
+        .fixedSize()
+    }
+}
+
+struct NotchPanelView: View {
     @ObservedObject var state: AppState
 
     var body: some View {
@@ -28,7 +61,7 @@ struct MenuBarPanelView: View {
             // Actions
             VStack(spacing: 2) {
                 Button {
-                    Self.showMainWindow()
+                    state.showMainWindow()
                 } label: {
                     Label("Open Meeting Recorder", systemImage: "macwindow")
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -38,27 +71,25 @@ struct MenuBarPanelView: View {
                 .padding(.vertical, 4)
 
                 Button {
-                    Self.showMainWindow()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        state.showPeople = true
-                    }
+                    state.showMainWindow()
+                    state.showPeople = true
                 } label: {
                     Label("People & Voices", systemImage: "person.wave.2")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
+                .disabled(state.showSettings || state.showOnboarding || state.selectionLocked)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
 
                 Button {
-                    Self.showMainWindow()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        state.showSettings = true
-                    }
+                    state.showMainWindow()
+                    state.showSettings = true
                 } label: {
                     Label("Settings", systemImage: "gearshape")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .disabled(state.showPeople || state.showOnboarding)
                 .buttonStyle(.plain)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
@@ -69,38 +100,37 @@ struct MenuBarPanelView: View {
 
             // Hotkey hint + Quit
             HStack {
-                Text("Ctrl+Opt+R to record from anywhere")
+                Text("⌃⌥R   Toggle recording")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                 Spacer()
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
 
             Button("Quit Meeting Recorder") {
-                if state.isRecording {
-                    Task {
-                        await state.stopRecordingAndWait()
-                        state.recordingStore.flush()
-                        await MainActor.run { NSApplication.shared.terminate(nil) }
-                    }
-                } else {
-                    state.recordingStore.flush()
-                    NSApplication.shared.terminate(nil)
-                }
+                NSApp.terminate(nil)
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .padding(.bottom, 4)
         }
-        .frame(width: 320)
+        .frame(width: 340)
     }
 
     // MARK: - Status Section
 
     @ViewBuilder
     private var statusSection: some View {
-        if state.isRecording {
+        if state.isStopping || state.isStarting || state.isReassigning {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text(state.isStopping ? "Finishing recording…" :
+                     state.isStarting ? "Preparing recording…" : "Updating speaker…")
+            }
+        } else if state.isRecording {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "record.circle.fill")
@@ -154,6 +184,7 @@ struct MenuBarPanelView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.regular)
+                .disabled(state.recordingStore.isReadOnly || state.showOnboarding || state.showSettings || state.showPeople)
             }
         }
     }
@@ -164,7 +195,7 @@ struct MenuBarPanelView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Recent")
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .textCase(.uppercase)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 2)
@@ -172,19 +203,19 @@ struct MenuBarPanelView: View {
             if state.recordingStore.recordings.isEmpty {
                 Text("No recordings yet")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
             } else {
                 ForEach(state.recordingStore.recordings.prefix(4)) { entry in
                     Button {
-                        state.selectRecording(entry)
-                        Self.showMainWindow()
+                        if !state.selectionLocked { state.selectRecording(entry) }
+                        state.showMainWindow()
                     } label: {
                         HStack(spacing: 8) {
                             statusDot(entry)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.title)
+                                Text(entry.title.isEmpty ? "Untitled" : entry.title)
                                     .font(.callout)
                                     .lineLimit(1)
                                 HStack(spacing: 4) {
@@ -246,17 +277,17 @@ struct MenuBarPanelView: View {
                     .foregroundStyle(.secondary)
                 Text(state.peopleStore.people.count == 1 ? "voice" : "voices")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
 
-            if Preferences.shared.captureSystemAudio {
+            if Preferences.shared.captureSystemAudio && !(state.isRecording && state.recorder.systemAudioWarning != nil) {
                 HStack(spacing: 4) {
                     Image(systemName: "speaker.wave.2")
                         .font(.caption2)
                         .foregroundStyle(.green)
                     Text("System audio on")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 HStack(spacing: 4) {
@@ -265,28 +296,16 @@ struct MenuBarPanelView: View {
                         .foregroundStyle(.orange)
                     Text("Mic only")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             Spacer()
 
-            Text("\(state.recordingStore.recordings.count) recordings")
+            Text("\(state.recordingStore.recordings.count) recording\(state.recordingStore.recordings.count == 1 ? "" : "s")")
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
-    }
-
-    // MARK: - Window Management
-
-    static func showMainWindow() {
-        NSApp.setActivationPolicy(.regular)
-        for window in NSApp.windows where window.frame.width > 400 {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     // MARK: - Helpers

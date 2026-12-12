@@ -2,9 +2,15 @@ import AppKit
 import Foundation
 
 class Preferences {
-    static let shared = Preferences()
+    static var shared = Preferences()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let basePath: String
+
+    init(defaults: UserDefaults = .standard, basePath: String = NSHomeDirectory() + "/.meeting-recorder") {
+        self.defaults = defaults
+        self.basePath = basePath
+    }
 
     // MARK: - Transcription
 
@@ -79,8 +85,8 @@ class Preferences {
     /// Hardware key code for the global toggle-recording hotkey (default: 15 = 'R').
     var hotkeyKeyCode: UInt16 {
         get {
-            let v = defaults.integer(forKey: "hotkeyKeyCode")
-            return v > 0 ? UInt16(v) : 15
+            guard let value = defaults.object(forKey: "hotkeyKeyCode") as? Int else { return 15 }
+            return UInt16(exactly: value) ?? 15
         }
         set { defaults.set(Int(newValue), forKey: "hotkeyKeyCode") }
     }
@@ -96,13 +102,19 @@ class Preferences {
 
     // MARK: - Paths
 
+    private func directory(_ key: String, fallback: String) -> String {
+        guard let value = defaults.string(forKey: key) else { return fallback }
+        let path = (value as NSString).expandingTildeInPath
+        return path.hasPrefix("/") ? path : fallback
+    }
+
     var meetingsPath: String {
-        get { defaults.string(forKey: "meetingsPath") ?? defaultMeetingsPath }
+        get { directory("meetingsPath", fallback: defaultMeetingsPath) }
         set { defaults.set(newValue, forKey: "meetingsPath") }
     }
 
     var recordingsPath: String {
-        get { defaults.string(forKey: "recordingsPath") ?? defaultRecordingsPath }
+        get { directory("recordingsPath", fallback: defaultRecordingsPath) }
         set { defaults.set(newValue, forKey: "recordingsPath") }
     }
 
@@ -145,11 +157,10 @@ class Preferences {
 
     // MARK: - Defaults
 
-    static let basePath = NSHomeDirectory() + "/.meeting-recorder"
-    private var defaultMeetingsPath: String { Self.basePath + "/meetings" }
-    private var defaultRecordingsPath: String { Self.basePath + "/recordings" }
-    static var peoplePath: String { basePath + "/people" }
+    private var defaultMeetingsPath: String { basePath + "/meetings" }
+    private var defaultRecordingsPath: String { basePath + "/recordings" }
+    static var peoplePath: String { shared.basePath + "/people" }
 
     // Legacy path for migration
-    static var legacyVoicesPath: String { basePath + "/voices" }
+    static var legacyVoicesPath: String { shared.basePath + "/voices" }
 }

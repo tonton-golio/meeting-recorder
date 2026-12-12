@@ -1,90 +1,31 @@
-# System Audio Capture Experiments
+# System audio diagnostics
 
-## Working Hypotheses
+Use synthetic audio to distinguish capture failures from mixing or transcription errors. Keep the following files together in a temporary directory.
 
-When the other person is missing from a recording, the failure is usually one of:
+- `demo.wav` is the final mix.
+- `demo.mic.wav` is the microphone track.
+- `demo.sys.wav` is the optional system track.
 
-- ScreenCaptureKit permission is denied or stale after rebuilding/signing the app.
-- Audio buffers arrive, but the buffer format is not decoded correctly.
-- The capture filter is tied to the wrong display in a multi-display setup.
-- The system stem is present but too quiet relative to the microphone in the final mix.
-- The meeting app routes call audio through a device or mode ScreenCaptureKit does not expose.
+## Offline audit
 
-## Implemented Changes
+From `swift/`, supply the path to a fixture or a directory containing several fixtures.
 
-- The capture filter now prefers the display containing the mouse, then the main display, instead of blindly using the first display returned by ScreenCaptureKit.
-- System audio decoding now handles non-interleaved and interleaved float/16-bit PCM buffers explicitly.
-- Each recording logs a system-audio capture report with callback count, decoded PCM buffers, conversion failures, frames written, audible buffers, peak level, and file size.
-- Mixing now checks whether the system stem is actually audible and applies a bounded automatic gain to system audio before combining it with the mic.
-- The app keeps the `.mic.wav` and `.sys.wav` stems while audio is retained, so failures can be audited after the fact.
-
-## Experiment 1: Offline Capture Audit
-
-Audit recent recordings:
-
-```bash
-cd swift
-swift run Experiments capture-audit
+```sh
+swift run Experiments capture-audit /path/to/fixtures/demo.wav
+swift run Experiments capture-audit /path/to/fixtures
 ```
 
-Audit one recording:
+The audit examines up to 25 recent mixes. It reports duration, root mean square level, peak amplitude, and the fraction of samples above the activity threshold. It prints the report and its temporary file path. No transcription model is needed.
 
-```bash
-cd swift
-swift run Experiments capture-audit ~/.meeting-recorder/recordings/RECORDING_ID.wav
-```
+| Observation | What to check |
+| --- | --- |
+| Missing system track | System capture setting, permission, and startup errors |
+| Silent track | Whether a sound played during the test and where it was routed |
+| Quiet track | Relative level in the mix after automatic gain |
+| Audible track and mix | Speech recognition or speaker identification |
 
-The report is also saved under:
+## Controlled test
 
-```text
-~/.meeting-recorder/test/results/capture-audit-*.txt
-```
+For a repeatable check of the mixer, run `swift test --filter mixAndRecovery`. The test generates a microphone tone and a stereo system tone, verifies the final duration and energy, then checks recovery and deletion.
 
-Interpretation:
-
-- `missing system stem`: ScreenCaptureKit failed before writing audio.
-- `system stem is silent`: permission, routing, meeting-app output, or no remote speech.
-- `system stem is audible but much quieter than mic`: mixing gain is the likely fix.
-- `system stem looks audible`: capture worked; issues are probably downstream transcription/diarization.
-
-Initial local audit on April 15, 2026:
-
-- 25 recent recordings audited.
-- 15 had no system stem.
-- 10 had a tiny/silent system stem.
-- 0 had an audible system stem.
-
-That baseline points to capture-layer failure rather than Whisper/diarization failure for the missing remote speaker cases.
-
-## Experiment 2: Live Meeting Probe
-
-Before a real meeting, play any short sound from the same app/device where the call audio will come from, then start a 10-second recording.
-
-Expected result:
-
-- The in-progress view should show a moving system waveform.
-- The capture audit should show an audible `.sys.wav` stem.
-
-If the waveform is flat:
-
-- Confirm Screen Recording permission for `Meeting Recorder`.
-- Toggle Screen Recording off/on after rebuilding the app.
-- Move the mouse to the display where the meeting app is visible before starting recording.
-- Check the meeting app's output device. If it is a special virtual or headset call device, test the system output speaker/headphones route.
-
-## Experiment 3: Known-Sound Test
-
-Play a locally generated tone or a short video while recording. Then run:
-
-```bash
-cd swift
-swift run Experiments capture-audit ~/.meeting-recorder/recordings/RECORDING_ID.wav
-```
-
-This separates ScreenCaptureKit capture problems from meeting-app-specific routing problems. If the tone records but the call does not, the meeting app or audio route is the likely culprit.
-
-## Bigger Options
-
-1. Add an in-app "System audio test" button that records 5 seconds and immediately reports whether system audio is audible.
-2. Offer a meeting-app/window picker and build the ScreenCaptureKit filter around the selected app/window.
-3. Add a virtual audio-device fallback for users who need maximum reliability across call apps. This is more invasive and less native, but it can be more predictable than display-based ScreenCaptureKit capture.
+To diagnose capture on a test Mac, use a short synthetic tone with a known output device. Observe the system waveform and compare the two tracks. ScreenCaptureKit prefers the display containing the pointer, falling back to the main display. Verify permission after changing the signing identity. The recorder reports decoded buffers, frames written, conversion failures, and audio levels to the system log.

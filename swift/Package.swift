@@ -22,6 +22,11 @@ let package = Package(
             ],
             path: "Sources"
         ),
+        .testTarget(
+            name: "RecorderTests",
+            dependencies: ["MeetingRecorder", "SpeakerMatchingCore"],
+            path: "Tests"
+        ),
         .executableTarget(
             name: "Experiments",
             dependencies: [

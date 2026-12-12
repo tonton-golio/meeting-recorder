@@ -4,7 +4,7 @@ import SwiftUI
 
 struct PeopleSheet: View {
     @ObservedObject var store: PeopleStore
-    @ObservedObject var player: AudioPlayer
+    @StateObject private var player = AudioPlayer()
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var selectedPersonID: UUID?
@@ -40,6 +40,7 @@ struct PeopleSheet: View {
                             },
                             busyMessage: $busyMessage
                         )
+                        .id(person.id)
                         .frame(minWidth: 420)
                     } else {
                         VStack {
@@ -55,6 +56,13 @@ struct PeopleSheet: View {
             }
         }
         .frame(minWidth: 800, idealWidth: 860, minHeight: 560, idealHeight: 620)
+        .onDisappear { player.stop() }
+        .alert("Voice library", isPresented: Binding(
+            get: { store.errorMessage != nil },
+            set: { if !$0 { store.errorMessage = nil } }
+        )) {
+            Button("OK") {}
+        } message: { Text(store.errorMessage ?? "") }
         .alert("Delete Person?", isPresented: $showDeleteConfirm) {
             Button("Delete", role: .destructive) {
                 if let person = toDelete {
@@ -206,7 +214,7 @@ struct PeopleSheet: View {
     // MARK: - Helpers
 
     fileprivate static func compactDuration(_ seconds: Double) -> String {
-        let s = Int(seconds)
+        let s = Int(exactly: seconds.rounded(.towardZero)) ?? 0
         if s >= 60 { return "\(s / 60)m \(String(format: "%02d", s % 60))s" }
         return "\(s)s"
     }
@@ -564,7 +572,7 @@ struct SampleCard: View {
     }
 
     private var durationString: String {
-        let s = Int(sample.duration)
+        let s = Int(exactly: sample.duration.rounded(.towardZero)) ?? 0
         if s >= 60 { return "\(s / 60):\(String(format: "%02d", s % 60))" }
         return "\(s)s"
     }
@@ -609,8 +617,7 @@ struct WaveformView: View {
     static func loadPeaks(url: URL, target: Int) async -> [Float] {
         await Task.detached(priority: .utility) { () -> [Float] in
             guard let file = try? AVAudioFile(forReading: url) else { return [] }
-            let frameCount = AVAudioFrameCount(file.length)
-            guard frameCount > 0 else { return [] }
+            guard let frameCount = AVAudioFrameCount(exactly: file.length), frameCount > 0, target > 0 else { return [] }
             let fmt = file.processingFormat
             guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCount) else { return [] }
             do { try file.read(into: buf) } catch { return [] }
@@ -648,7 +655,7 @@ struct AvatarCircle: View {
 
     var body: some View {
         ZStack {
-            Circle().fill(color)
+            Circle().fill(Self.color(for: name))
             Text(initials)
                 .font(.system(size: size * 0.38, weight: .semibold))
                 .foregroundStyle(.white)
@@ -664,7 +671,7 @@ struct AvatarCircle: View {
         return String(name.prefix(1)).uppercased()
     }
 
-    private var color: Color {
+    static func color(for name: String) -> Color {
         // Deterministic hue from name
         var h: UInt32 = 2166136261
         for byte in name.utf8 {
@@ -756,7 +763,7 @@ struct SplitPickerView: View {
                             else { selected.insert(sample.id) }
                         }
                     VStack(alignment: .leading) {
-                        Text("\(Int(sample.duration))s")
+                        Text(PeopleSheet.compactDuration(sample.duration))
                             .font(.system(size: 12))
                         Text(sample.createdAt.formatted(date: .abbreviated, time: .omitted))
                             .font(.caption2)
@@ -830,6 +837,7 @@ struct LiveSampleRecorderView: View {
             }
             .contentShape(Circle())
             .onTapGesture {
+                guard !isExtracting else { return }
                 if isRecording { stopRecording() } else { startRecording() }
             }
 
@@ -857,6 +865,7 @@ struct LiveSampleRecorderView: View {
         }
         .padding(24)
         .frame(width: 360, height: 420)
+        .interactiveDismissDisabled(isRecording || isExtracting)
     }
 
     private func startRecording() {
@@ -893,8 +902,8 @@ struct LiveSampleRecorderView: View {
 
     private func stopRecording() {
         timer?.invalidate(); timer = nil
-        recorder?.stop()
         let duration = recorder?.currentTime ?? elapsed
+        recorder?.stop()
         isRecording = false
         recorder = nil
         guard let url = tempURL else { return }
@@ -925,6 +934,7 @@ struct LiveSampleRecorderView: View {
                     quality = nil
                 } else {
                     await MainActor.run {
+                        guard tempURL == url else { return }
                         self.error = "Could not extract a voice embedding from that clip. Try again in a quieter environment."
                         self.isExtracting = false
                         try? FileManager.default.removeItem(at: url)
@@ -933,6 +943,7 @@ struct LiveSampleRecorderView: View {
                     return
                 }
                 await MainActor.run {
+                    guard tempURL == url else { return }
                     onSaved(url, duration, embedding, quality)
                     isExtracting = false
                     tempURL = nil
@@ -940,6 +951,7 @@ struct LiveSampleRecorderView: View {
                 }
             } catch {
                 await MainActor.run {
+                    guard tempURL == url else { return }
                     self.error = "Embedding failed: \(error.localizedDescription)"
                     self.isExtracting = false
                     try? FileManager.default.removeItem(at: url)

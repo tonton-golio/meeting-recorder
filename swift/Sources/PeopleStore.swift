@@ -8,6 +8,13 @@ import SwiftUI
 class PeopleStore: ObservableObject {
     @Published private(set) var people: [Person] = []
 
+    @Published var errorMessage: String?
+    private var isReadOnly = false
+
+    init(people: [Person] = []) {
+        self.people = people
+    }
+
     /// Marker for the embedding model currently in use. If this changes across
     /// app versions, stored samples with a different `modelVersion` should be
     /// re-embedded from their stored audio via `reembedSample(...)`.
@@ -38,19 +45,24 @@ class PeopleStore: ObservableObject {
             people = try decoder.decode([Person].self, from: data)
             people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         } catch {
-            print("Failed to load people index: \(error)")
+            isReadOnly = true
+            errorMessage = "Cannot read the voice library. Its index has been left untouched. \(error.localizedDescription)"
         }
     }
 
-    private func saveIndex() {
+    @discardableResult
+    private func saveIndex() -> Bool {
+        guard !isReadOnly else { return false }
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = .prettyPrinted
             let data = try encoder.encode(people)
             try data.write(to: indexURL, options: .atomic)
+            return true
         } catch {
-            print("Failed to save people index: \(error)")
+            errorMessage = "Cannot save voice profiles. \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -64,14 +76,15 @@ class PeopleStore: ObservableObject {
         embedding: [Float],
         qualityScore: Float? = nil,
         captureSource: AudioCaptureSource? = nil
-    ) async -> Person {
+    ) async -> Person? {
+        guard !isReadOnly else { return nil }
         let personID = UUID()
         let personDir = peopleDir.appendingPathComponent(personID.uuidString)
         try? FileManager.default.createDirectory(at: personDir, withIntermediateDirectories: true)
 
         let sampleID = UUID()
         let sampleURL = personDir.appendingPathComponent("\(sampleID.uuidString).caf")
-        await extractAudioClip(from: audioURL, start: startTime, end: endTime, to: sampleURL)
+        guard await extractAudioClip(from: audioURL, start: startTime, end: endTime, to: sampleURL) else { return nil }
 
         let sample = VoiceSample(
             id: sampleID,
@@ -95,8 +108,7 @@ class PeopleStore: ObservableObject {
 
         people.append(person)
         people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        saveIndex()
-        return person
+        return saveIndex() ? person : nil
     }
 
     /// Create a person from an already-recorded audio clip file (e.g. from onboarding).
@@ -109,7 +121,8 @@ class PeopleStore: ObservableObject {
         qualityScore: Float? = nil,
         captureSource: AudioCaptureSource? = nil,
         notes: String? = nil
-    ) -> Person {
+    ) -> Person? {
+        guard !isReadOnly else { return nil }
         let personID = UUID()
         let personDir = peopleDir.appendingPathComponent(personID.uuidString)
         try? FileManager.default.createDirectory(at: personDir, withIntermediateDirectories: true)
@@ -117,11 +130,11 @@ class PeopleStore: ObservableObject {
         let sampleID = UUID()
         let sampleURL = personDir.appendingPathComponent("\(sampleID.uuidString).caf")
         let fm = FileManager.default
-        _ = try? fm.removeItem(at: sampleURL)
         do {
             try fm.moveItem(at: existingClipURL, to: sampleURL)
         } catch {
-            _ = try? fm.copyItem(at: existingClipURL, to: sampleURL)
+            errorMessage = "Cannot save sample. \(error.localizedDescription)"
+            return nil
         }
 
         let sample = VoiceSample(
@@ -146,13 +159,14 @@ class PeopleStore: ObservableObject {
 
         people.append(person)
         people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        saveIndex()
-        return person
+        return saveIndex() ? person : nil
     }
 
     func rename(_ person: Person, to newName: String) {
         guard let idx = people.firstIndex(where: { $0.id == person.id }) else { return }
-        people[idx].name = newName
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        people[idx].name = name
         people[idx].updatedAt = Date()
         people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         saveIndex()
@@ -167,13 +181,21 @@ class PeopleStore: ObservableObject {
 
     func delete(_ person: Person) {
         let personDir = peopleDir.appendingPathComponent(person.id.uuidString)
-        try? FileManager.default.removeItem(at: personDir)
+        do {
+            if FileManager.default.fileExists(atPath: personDir.path) {
+                try FileManager.default.removeItem(at: personDir)
+            }
+        } catch {
+            errorMessage = "Could not delete voice profile. \(error.localizedDescription)"
+            return
+        }
         people.removeAll { $0.id == person.id }
         saveIndex()
     }
 
     // MARK: - Sample Management
 
+    @discardableResult
     func addSample(
         to person: Person,
         audioURL: URL,
@@ -182,15 +204,20 @@ class PeopleStore: ObservableObject {
         embedding: [Float],
         qualityScore: Float? = nil,
         captureSource: AudioCaptureSource? = nil
-    ) async {
-        guard let idx = people.firstIndex(where: { $0.id == person.id }) else { return }
+    ) async -> Bool {
+        guard !isReadOnly, people.contains(where: { $0.id == person.id }) else { return false }
 
         let personDir = peopleDir.appendingPathComponent(person.id.uuidString)
         try? FileManager.default.createDirectory(at: personDir, withIntermediateDirectories: true)
 
         let sampleID = UUID()
         let sampleURL = personDir.appendingPathComponent("\(sampleID.uuidString).caf")
-        await extractAudioClip(from: audioURL, start: startTime, end: endTime, to: sampleURL)
+        guard await extractAudioClip(from: audioURL, start: startTime, end: endTime, to: sampleURL) else { return false }
+        // The list can be renamed, sorted, merged or deleted while export is suspended.
+        guard let idx = people.firstIndex(where: { $0.id == person.id }) else {
+            try? FileManager.default.removeItem(at: sampleURL)
+            return false
+        }
 
         let sample = VoiceSample(
             id: sampleID,
@@ -205,12 +232,13 @@ class PeopleStore: ObservableObject {
 
         people[idx].samples.append(sample)
         people[idx].updatedAt = Date()
-        saveIndex()
+        return saveIndex()
     }
 
     /// Add a sample whose audio clip already exists at `existingClipURL`.
-    /// The file is moved/copied into the person's folder. Used by the live
+    /// The file is moved into the person's folder. Used by the live
     /// "record new sample" flow in PeopleSheet.
+    @discardableResult
     func addSampleFromFile(
         to person: Person,
         existingClipURL: URL,
@@ -218,20 +246,19 @@ class PeopleStore: ObservableObject {
         embedding: [Float],
         qualityScore: Float? = nil,
         captureSource: AudioCaptureSource? = nil
-    ) {
-        guard let idx = people.firstIndex(where: { $0.id == person.id }) else { return }
+    ) -> Bool {
+        guard !isReadOnly, let idx = people.firstIndex(where: { $0.id == person.id }) else { return false }
         let personDir = peopleDir.appendingPathComponent(person.id.uuidString)
         try? FileManager.default.createDirectory(at: personDir, withIntermediateDirectories: true)
 
         let sampleID = UUID()
         let sampleURL = personDir.appendingPathComponent("\(sampleID.uuidString).caf")
         let fm = FileManager.default
-        _ = try? fm.removeItem(at: sampleURL)
         do {
             try fm.moveItem(at: existingClipURL, to: sampleURL)
         } catch {
-            // Fall back to copy
-            _ = try? fm.copyItem(at: existingClipURL, to: sampleURL)
+            errorMessage = "Cannot save sample. \(error.localizedDescription)"
+            return false
         }
 
         let sample = VoiceSample(
@@ -247,14 +274,21 @@ class PeopleStore: ObservableObject {
 
         people[idx].samples.append(sample)
         people[idx].updatedAt = Date()
-        saveIndex()
+        return saveIndex()
     }
 
     func removeSample(_ sample: VoiceSample, from person: Person) {
         guard let idx = people.firstIndex(where: { $0.id == person.id }) else { return }
         let personDir = peopleDir.appendingPathComponent(person.id.uuidString)
         let sampleFile = personDir.appendingPathComponent(sample.filename)
-        try? FileManager.default.removeItem(at: sampleFile)
+        do {
+            if FileManager.default.fileExists(atPath: sampleFile.path) {
+                try FileManager.default.removeItem(at: sampleFile)
+            }
+        } catch {
+            errorMessage = "Could not delete voice sample. \(error.localizedDescription)"
+            return
+        }
 
         people[idx].samples.removeAll { $0.id == sample.id }
 
@@ -275,76 +309,65 @@ class PeopleStore: ObservableObject {
         guard let dstIdx = people.firstIndex(where: { $0.id == destination.id }),
               let srcIdx = people.firstIndex(where: { $0.id == source.id }) else { return }
 
-        let fm = FileManager.default
-        let srcDir = peopleDir.appendingPathComponent(source.id.uuidString)
-        let dstDir = peopleDir.appendingPathComponent(destination.id.uuidString)
-        try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
-
-        for sample in people[srcIdx].samples {
-            let srcFile = srcDir.appendingPathComponent(sample.filename)
-            let dstFile = dstDir.appendingPathComponent(sample.filename)
-            if fm.fileExists(atPath: srcFile.path) {
-                try? fm.moveItem(at: srcFile, to: dstFile)
-            }
-            people[dstIdx].samples.append(sample)
+        let samples = people[srcIdx].samples
+        transfer(samples, from: source, to: destination.id) {
+            people[dstIdx].samples.append(contentsOf: samples)
+            people[dstIdx].updatedAt = Date()
+            people.remove(at: srcIdx)
         }
-        people[dstIdx].updatedAt = Date()
-
-        // Clean up source folder and remove person
-        try? fm.removeItem(at: srcDir)
-        people.remove(at: srcIdx)
-        saveIndex()
     }
 
-    /// Split: move the given samples out of `person` into a new `Person` with `newName`.
-    /// If all samples are moved, the original person is deleted.
     func split(person: Person, sampleIDs: Set<UUID>, newName: String) {
-        guard !sampleIDs.isEmpty else { return }
-        guard let srcIdx = people.firstIndex(where: { $0.id == person.id }) else { return }
+        guard let index = people.firstIndex(where: { $0.id == person.id }) else { return }
+        let samples = people[index].samples.filter { sampleIDs.contains($0.id) }
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !samples.isEmpty, !name.isEmpty else { return }
+        let newPerson = Person(id: UUID(), name: name, samples: samples, createdAt: Date(), updatedAt: Date())
+        transfer(samples, from: person, to: newPerson.id) {
+            people[index].samples.removeAll { sampleIDs.contains($0.id) }
+            people[index].updatedAt = Date()
+            if people[index].samples.isEmpty { people.remove(at: index) }
+            people.append(newPerson)
+            people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
 
+    /// Keep original clips until every copy and the updated index have succeeded.
+    private func transfer(_ samples: [VoiceSample], from source: Person, to id: UUID, update: () -> Void) {
         let fm = FileManager.default
-        let srcDir = peopleDir.appendingPathComponent(person.id.uuidString)
-        let newPersonID = UUID()
-        let newDir = peopleDir.appendingPathComponent(newPersonID.uuidString)
-        try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
-
-        var moved: [VoiceSample] = []
-        for sample in people[srcIdx].samples where sampleIDs.contains(sample.id) {
-            let srcFile = srcDir.appendingPathComponent(sample.filename)
-            let dstFile = newDir.appendingPathComponent(sample.filename)
-            if fm.fileExists(atPath: srcFile.path) {
-                try? fm.moveItem(at: srcFile, to: dstFile)
+        let destination = peopleDir.appendingPathComponent(id.uuidString)
+        let previous = people
+        var copies: [URL] = []
+        do {
+            try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+            for sample in samples {
+                let target = destination.appendingPathComponent(sample.filename)
+                try fm.copyItem(at: sampleURL(for: sample, person: source), to: target)
+                copies.append(target)
             }
-            moved.append(sample)
+            update()
+            guard saveIndex() else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            people = previous
+            for url in copies { try? fm.removeItem(at: url) }
+            errorMessage = "Could not move voice samples. \(error.localizedDescription)"
+            return
         }
-        people[srcIdx].samples.removeAll { sampleIDs.contains($0.id) }
-
-        let newPerson = Person(
-            id: newPersonID,
-            name: newName,
-            samples: moved,
-            createdAt: Date(),
-            updatedAt: Date(),
-            notes: nil
-        )
-        people.append(newPerson)
-
-        if people[srcIdx].samples.isEmpty {
-            try? fm.removeItem(at: srcDir)
-            people.remove(at: srcIdx)
-        } else {
-            people[srcIdx].updatedAt = Date()
+        for sample in samples {
+            do { try fm.removeItem(at: sampleURL(for: sample, person: source)) }
+            catch { errorMessage = "Could not remove the original sample. \(error.localizedDescription)" }
         }
-
-        people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        saveIndex()
+        let directory = personDirectory(for: source)
+        if (try? fm.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+            try? fm.removeItem(at: directory)
+        }
     }
 
     // MARK: - Voice Matching (max-over-samples)
 
     /// Best similarity between `embedding` and any sample of `person`.
     /// This is what matching uses — not the old mean "aggregate" vector —
-    /// so a person with samples from different conditions (in-person / Zoom /
+    /// so a person with samples from different conditions (in-person / calls /
     /// headphones) can still be recognised in any of them. When the candidate
     /// source is known, a small same-source bonus/cross-source penalty is used
     /// as a tie-breaker.
@@ -431,12 +454,8 @@ class PeopleStore: ObservableObject {
     /// samples. Returns nil when the person has no samples yet (no guard).
     func similarityToExistingSamples(embedding: [Float], person: Person) -> Float? {
         guard !person.samples.isEmpty else { return nil }
-        var best: Float = -1
-        for sample in person.samples where !sample.embedding.isEmpty {
-            let score = Self.cosineSimilarity(embedding, sample.embedding)
-            if score > best { best = score }
-        }
-        return best < 0 ? nil : best
+        return person.samples.lazy.filter { !$0.embedding.isEmpty }
+            .map { Self.cosineSimilarity(embedding, $0.embedding) }.max()
     }
 
     // MARK: - Calibration helpers
@@ -622,6 +641,7 @@ class PeopleStore: ObservableObject {
             people[pIdx].samples[sIdx].modelVersion = Self.currentEmbeddingModelVersion
             if let q = newQuality { people[pIdx].samples[sIdx].qualityScore = q }
             people[pIdx].updatedAt = Date()
+            saveIndex()
         } catch {
             NSLog("[PeopleStore] Re-embed failed for sample \(sample.id): \(error)")
         }
@@ -672,7 +692,7 @@ class PeopleStore: ObservableObject {
             return false
         }
 
-        await addSample(
+        return await addSample(
             to: person,
             audioURL: audioURL,
             startTime: startTime,
@@ -681,7 +701,6 @@ class PeopleStore: ObservableObject {
             qualityScore: quality,
             captureSource: captureSource
         )
-        return true
     }
 
     /// Same as `learnSampleFromAudioRange` but creates the Person first.
@@ -736,8 +755,7 @@ class PeopleStore: ObservableObject {
         )
     }
 
-    /// Re-embed every sample in the library using `diarizer`. Saves once at
-    /// the end. Returns number of samples successfully re-embedded.
+    /// Re-embed all samples and return the number of updated embeddings.
     @discardableResult
     func reembedAll(using diarizer: OfflineDiarizerManager) async -> Int {
         var count = 0
@@ -764,7 +782,8 @@ class PeopleStore: ObservableObject {
         let normA = sqrt(a.reduce(Float(0)) { $0 + $1 * $1 })
         let normB = sqrt(b.reduce(Float(0)) { $0 + $1 * $1 })
         guard normA > 0, normB > 0 else { return 0 }
-        return dot / (normA * normB)
+        let value = dot / (normA * normB)
+        return value.isFinite ? min(1, max(-1, value)) : 0
     }
 
     static func normalize(_ v: [Float]) -> [Float] {
@@ -775,29 +794,36 @@ class PeopleStore: ObservableObject {
 
     // MARK: - Audio Extraction
 
-    private func extractAudioClip(from sourceURL: URL, start: Double, end: Double, to destURL: URL) async {
+    @discardableResult
+    private func extractAudioClip(from sourceURL: URL, start: Double, end: Double, to destURL: URL) async -> Bool {
+        guard start >= 0, end > start, FileManager.default.fileExists(atPath: sourceURL.path) else {
+            errorMessage = "No audio available for the voice sample."
+            return false
+        }
         let asset = AVURLAsset(url: sourceURL)
         let timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 1000),
             duration: CMTime(seconds: end - start, preferredTimescale: 1000)
         )
 
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else { return }
+        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else { return false }
         exportSession.outputURL = destURL
         exportSession.outputFileType = .caf
         exportSession.timeRange = timeRange
 
-        if #available(macOS 15.0, *) {
-            do {
+        do {
+            if #available(macOS 15.0, *) {
                 try await exportSession.export(to: destURL, as: .caf)
-            } catch {
-                print("Failed to extract audio clip: \(error)")
+            } else {
+                await exportSession.export()
+                if let error = exportSession.error { throw error }
             }
-        } else {
-            await exportSession.export()
-            if let error = exportSession.error {
-                print("Failed to extract audio clip: \(error)")
-            }
+            guard try AVAudioFile(forReading: destURL).length > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: destURL)
+            errorMessage = "Could not extract voice sample. \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -825,6 +851,8 @@ class PeopleStore: ObservableObject {
             try? fm.createDirectory(at: personDir, withIntermediateDirectories: true)
 
             // Copy the audio sample
+            guard !legacy.sampleFilename.contains("/"), legacy.sampleFilename != "..",
+                  !legacy.sampleFilename.isEmpty else { continue }
             let legacySampleURL = legacyDir.appendingPathComponent(legacy.sampleFilename)
             let sampleID = UUID()
             let newSampleURL = personDir.appendingPathComponent("\(sampleID.uuidString).caf")

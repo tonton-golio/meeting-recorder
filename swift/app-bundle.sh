@@ -6,14 +6,15 @@ BUILD_NUMBER="1"
 
 build_release() {
     swift build -c release --product MeetingRecorder "$@"
+    BIN_DIR=$(swift build -c release --show-bin-path "$@")
 }
 
 assemble_app() {
     local app="$1" identity="$2" bundle
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp .build/release/MeetingRecorder "$app/Contents/MacOS/"
+    cp "$BIN_DIR/MeetingRecorder" "$app/Contents/MacOS/"
     cp ../AppIcon.icns "$app/Contents/Resources/"
-    for bundle in .build/release/*.bundle; do
+    for bundle in "$BIN_DIR"/*.bundle; do
         if [[ -d "$bundle" ]]; then
             cp -R "$bundle" "$app/Contents/Resources/"
         fi
@@ -43,9 +44,6 @@ assemble_app() {
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <!-- LSUIElement removed: the app launches with a window and dock icon.
-         MainView toggles NSApp.activationPolicy between .regular (window open)
-         and .accessory (window closed, menu-bar-only). -->
     <key>NSMicrophoneUsageDescription</key>
     <string>Meeting Recorder needs microphone access to record your meetings.</string>
     <key>NSScreenCaptureUsageDescription</key>
@@ -59,6 +57,6 @@ PLIST
     printf 'APPL????' > "$app/Contents/PkgInfo"
 
     xattr -cr "$app"
-    codesign --force --sign "$identity" --entitlements build/entitlements.plist "$app"
+    codesign --force --sign "$identity" --entitlements Resources/entitlements.plist "$app"
     codesign --verify --deep --strict "$app"
 }

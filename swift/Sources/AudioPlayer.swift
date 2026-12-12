@@ -40,12 +40,17 @@ class AudioPlayer: ObservableObject {
     }
 
     func resume() {
-        player?.play()
+        guard let player, player.play() else {
+            isPlaying = false
+            errorMessage = "Could not resume playback."
+            return
+        }
         isPlaying = true
         startTimer()
     }
 
     func stop() {
+        errorMessage = ""
         player?.stop()
         player = nil
         isPlaying = false
@@ -57,6 +62,7 @@ class AudioPlayer: ObservableObject {
 
     func seek(to fraction: Double) {
         guard let player = player else { return }
+        let fraction = min(1, max(0, fraction))
         let time = fraction * player.duration
         player.currentTime = time
         currentTime = time
@@ -93,7 +99,7 @@ class AudioPlayer: ObservableObject {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard let self = self, let p = self.player else { break }
+                guard !Task.isCancelled, let self = self, let p = self.player else { break }
                 self.currentTime = p.currentTime
                 self.totalDuration = p.duration
                 self.progress = p.duration > 0 ? p.currentTime / p.duration : 0

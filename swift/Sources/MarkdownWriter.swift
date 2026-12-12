@@ -8,8 +8,10 @@ struct MarkdownWriter {
         recordingID: String,
         duration: TimeInterval,
         speakers: [String] = [],
-        notes: String? = nil
+        notes: String? = nil,
+        date: Date = Date()
     ) throws -> String {
+        guard !recordingID.isEmpty, !recordingID.contains("/") else { throw CocoaError(.fileWriteInvalidFileName) }
         let prefs = Preferences.shared
         let dir = URL(fileURLWithPath: prefs.meetingsPath)
         let fm = FileManager.default
@@ -19,51 +21,42 @@ struct MarkdownWriter {
         let filename = "\(recordingID)-\(slug).md"
         let filepath = dir.appendingPathComponent(filename)
 
-        // On rename + re-save, delete old file whose prefix matches the recordingID
-        if let contents = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            let prefix = recordingID + "-"
-            for file in contents where file.pathExtension == "md"
-                && file.lastPathComponent.hasPrefix(prefix)
-                && file.lastPathComponent != filename {
-                try? fm.removeItem(at: file)
-            }
-        }
-
         // Resolve which speakers have a people page (for wikilinks)
         let linkedSpeakers = resolveLinkedSpeakers(speakers)
 
         // Apply wikilinks in transcript body
         // Transcript format: [Speaker Name] [MM:SS]
         // Replace [Speaker Name] with [[slug|Speaker Name]] (Obsidian alias syntax)
-        var linkedTranscript = transcript
-        for (name, slugName) in linkedSpeakers {
-            linkedTranscript = linkedTranscript.replacingOccurrences(
-                of: "[\(name)]",
-                with: "[[\(slugName)|\(name)]]"
-            )
-        }
-
-        let durationStr = duration > 0 ? "\(Int(duration / 60)) min" : ""
-        let audioFile = recordingID.isEmpty ? "" : "\(recordingID).wav"
-        let safeTitle = title.replacingOccurrences(of: "\"", with: "'")
-
-        // Build quoted speaker list with wikilinks where applicable
-        let speakerEntries: [String] = speakers.map { name in
-            if let (_, slugName) = linkedSpeakers.first(where: { $0.0 == name }) {
-                return "\"[[\(slugName)|\(name)]]\""
+        let linkedTranscript = transcript.components(separatedBy: "\n").map { line in
+            for (name, slug) in linkedSpeakers where line.hasPrefix("[\(name)] [") {
+                return "[[\(slug)|\(name)]]" + line.dropFirst(name.count + 2)
             }
-            return "\"\(name)\""
+            return line
+        }.joined(separator: "\n")
+
+        let minutes = Int(exactly: (duration / 60).rounded(.towardZero)) ?? 0
+        let durationStr = duration > 0 ? "\(minutes) min" : ""
+        let audioFile = "\(recordingID).wav"
+        // A JSON string is also a valid double-quoted YAML scalar.
+        func quote(_ value: String) throws -> String {
+            String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        }
+        let speakerEntries = try speakers.map { name in
+            if let (_, slug) = linkedSpeakers.first(where: { $0.0 == name }) {
+                return try quote("[[\(slug)|\(name)]]")
+            }
+            return try quote(name)
         }
 
         var lines: [String] = []
         lines.append("---")
-        lines.append("date: \(todayISO())")
-        lines.append("title: \"\(safeTitle)\"")
+        lines.append("date: \(dateISO(date))")
+        lines.append("title: \(try quote(title))")
         lines.append("duration: \"\(durationStr)\"")
         if !speakerEntries.isEmpty {
             lines.append("speakers: [\(speakerEntries.joined(separator: ", "))]")
         }
-        lines.append("audio_file: \"\(audioFile)\"")
+        lines.append("audio_file: \(try quote(audioFile))")
         lines.append("tags: [meeting]")
         lines.append("---")
         lines.append("")
@@ -82,7 +75,24 @@ struct MarkdownWriter {
 
         let content = lines.joined(separator: "\n")
         try content.write(to: filepath, atomically: true, encoding: .utf8)
+        try removePreviousExports(recordingID: recordingID, keeping: filename)
         return filepath.path
+    }
+
+    /// Only delete files with the recorder's matching front matter, after the new write succeeds.
+    static func removePreviousExports(recordingID: String, keeping filename: String? = nil) throws {
+        let dir = URL(fileURLWithPath: Preferences.shared.meetingsPath)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return }
+        let files = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey])
+        for file in files where file.pathExtension == "md" && file.lastPathComponent.hasPrefix(recordingID + "-")
+            && file.lastPathComponent != filename {
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            let contents = try String(contentsOf: file, encoding: .utf8)
+            guard contents.hasPrefix("---\n"), let end = contents.range(of: "\n---\n"),
+                  contents[..<end.lowerBound].contains("\naudio_file: \"\(recordingID).wav\"\n") else { continue }
+            try fm.removeItem(at: file)
+        }
     }
 
     /// For each speaker name, check if a people page exists under peoplePagesPath.
@@ -160,10 +170,11 @@ struct MarkdownWriter {
 
     // MARK: - Helpers
 
-    private static func todayISO() -> String {
+    private static func dateISO(_ date: Date) -> String {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: Date())
+        return f.string(from: date)
     }
 
     static func slugify(_ text: String) -> String {

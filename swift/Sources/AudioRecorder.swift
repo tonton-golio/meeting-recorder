@@ -2,17 +2,8 @@ import AVFoundation
 import Foundation
 import SpeakerMatchingCore
 
-/// Debug logger that writes to a file (macOS GUI apps swallow stdout/stderr).
-func debugLog(_ msg: String) {
-    let line = "\(Date()): \(msg)\n"
-    let path = NSHomeDirectory() + "/.meeting-recorder/debug.log"
-    if let fh = FileHandle(forWritingAtPath: path) {
-        fh.seekToEndOfFile()
-        fh.write(line.data(using: .utf8)!)
-        fh.closeFile()
-    } else {
-        FileManager.default.createFile(atPath: path, contents: line.data(using: .utf8))
-    }
+func debugLog(_ message: String) {
+    NSLog("%@", message)
 }
 
 @MainActor
@@ -31,7 +22,8 @@ class AudioRecorder: ObservableObject {
     private(set) var duration: TimeInterval = 0
 
     // System-audio side channel (captures what would be heard through headphones/speakers)
-    private var systemAudio: AnyObject?            // SystemAudioCapture (boxed for macOS <14 safety)
+    private var systemAudio: SystemAudioCapture?
+    private var captureStart: Task<Void, Never>?
     private var systemAudioURL: URL?
     @Published var systemAudioWarning: String?      // non-nil if we couldn't start SCK
 
@@ -47,7 +39,7 @@ class AudioRecorder: ObservableObject {
         return Date().timeIntervalSince(start)
     }
 
-    func start() throws {
+    func start() throws -> String {
         guard !isRecording else { throw RecorderError.alreadyRecording }
         systemAudioWarning = nil
         debugLog("[AudioRecorder] start() called — captureSystemAudio=\(Preferences.shared.captureSystemAudio) voiceProcessing=\(Preferences.shared.voiceProcessingEnabled)")
@@ -55,7 +47,13 @@ class AudioRecorder: ObservableObject {
         let recordingsDir = URL(fileURLWithPath: Preferences.shared.recordingsPath)
         try FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
 
-        let id = Self.makeID()
+        let base = Self.makeID()
+        var id = base
+        while [".wav", ".mic.wav", ".sys.wav"].contains(where: {
+            FileManager.default.fileExists(atPath: recordingsDir.appendingPathComponent(id + $0).path)
+        }) {
+            id = base + "_" + UUID().uuidString
+        }
         let micURL = recordingsDir.appendingPathComponent("\(id).mic.wav")
         let finalURL = recordingsDir.appendingPathComponent("\(id).wav")
         let sysURL = recordingsDir.appendingPathComponent("\(id).sys.wav")
@@ -101,11 +99,11 @@ class AudioRecorder: ObservableObject {
 
         // Best-effort: set up system-audio capture (the other side of calls).
         // Assign systemAudio BEFORE startMetering() so the level callback wires up.
-        if Preferences.shared.captureSystemAudio, #available(macOS 14.0, *) {
+        if Preferences.shared.captureSystemAudio {
             let capture = SystemAudioCapture()
             capture.onCaptureIssueDetected = { [weak self] message in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.recordingID == id else { return }
                     self.systemAudioWarning = message
                     debugLog("[AudioRecorder] System audio issue: \(message)")
                 }
@@ -117,23 +115,23 @@ class AudioRecorder: ObservableObject {
         startMetering()
 
         // Start the async capture after metering is wired up.
-        if Preferences.shared.captureSystemAudio, #available(macOS 14.0, *),
-           let capture = systemAudio as? SystemAudioCapture {
-            Task.detached { [weak self] in
+        if let capture = systemAudio {
+            captureStart = Task { [weak self] in
                 do {
                     try await capture.start(outputURL: sysURL)
-                    debugLog("[AudioRecorder] System audio capture started successfully")
                 } catch {
-                    await MainActor.run {
-                        self?.systemAudioWarning = error.localizedDescription
-                        debugLog("[AudioRecorder] System audio capture FAILED: \(error)")
-                    }
+                    self?.systemAudioWarning = error.localizedDescription
+                    debugLog("[AudioRecorder] System audio capture failed: \(error)")
                 }
             }
         }
+        return id
     }
 
-    func stop() async throws -> (id: String, url: URL, duration: TimeInterval) {
+    func stop() async throws -> (id: String, url: URL, duration: TimeInterval, micOnly: Bool) {
+        guard isRecording, let id = recordingID, let finalURL = filePath else {
+            throw RecorderError.notRecording
+        }
         stopMetering()
         let recordedDuration: TimeInterval
         if let vp = vpCapture {
@@ -146,8 +144,6 @@ class AudioRecorder: ObservableObject {
         let dur = recordedDuration > 0
             ? recordedDuration
             : Date().timeIntervalSince(startTime ?? Date())
-        let id = recordingID ?? ""
-        let finalURL = filePath ?? URL(fileURLWithPath: "")
         let sysURL = systemAudioURL
         let recordingsDir = finalURL.deletingLastPathComponent()
         let micURL = recordingsDir.appendingPathComponent("\(id).mic.wav")
@@ -165,28 +161,24 @@ class AudioRecorder: ObservableObject {
         systemAudio = nil
         systemAudioURL = nil
 
-        try await Task.detached(priority: .userInitiated) {
-            if #available(macOS 14.0, *), let capture = sysCapture as? SystemAudioCapture {
-                await capture.stop()
-                let report = capture.report()
-                debugLog("[AudioRecorder] System audio report: \(report.logLine)")
-                if let warning = report.warningMessage {
-                    await MainActor.run {
-                        self.systemAudioWarning = self.systemAudioWarning ?? warning
-                        debugLog("[AudioRecorder] \(warning)")
-                    }
-                }
-            }
-            // Small settle delay to ensure the SCK file is fully flushed.
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            await Self.produceFinalMix(micURL: micURL, sysURL: sysURL, finalURL: finalURL)
+        // A rapid stop can arrive while ScreenCaptureKit is still obtaining permission.
+        await captureStart?.value
+        captureStart = nil
+        if let sysCapture {
+            await sysCapture.stop()
+            let report = sysCapture.report()
+            debugLog("[AudioRecorder] System audio report: \(report.logLine)")
+            systemAudioWarning = systemAudioWarning ?? report.warningMessage
+        }
+        let micOnly = try await Task.detached(priority: .userInitiated) {
+            try Self.produceFinalMix(micURL: micURL, sysURL: sysURL, finalURL: finalURL)
         }.value
-
-        return (id, finalURL, dur)
+        return (id, finalURL, dur, micOnly)
     }
 
     private static func makeID() -> String {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyyMMdd_HHmmss"
         return f.string(from: Date())
     }
@@ -198,10 +190,10 @@ class AudioRecorder: ObservableObject {
         systemLevelHistory = Array(repeating: 0, count: Self.historySize)
 
         // Wire up system audio level callback
-        if #available(macOS 14.0, *), let capture = systemAudio as? SystemAudioCapture {
+        if let capture = systemAudio, let id = recordingID {
             capture.levelCallback = { [weak self] level in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRecording else { return }
+                    guard let self, self.recordingID == id else { return }
                     self.systemLevelHistory.append(level)
                     if self.systemLevelHistory.count > Self.historySize {
                         self.systemLevelHistory.removeFirst(self.systemLevelHistory.count - Self.historySize)
@@ -243,9 +235,6 @@ class AudioRecorder: ObservableObject {
     private func stopMetering() {
         meterTimer?.invalidate()
         meterTimer = nil
-        if #available(macOS 14.0, *), let capture = systemAudio as? SystemAudioCapture {
-            capture.levelCallback = nil
-        }
     }
 
     // MARK: - Offline mix of mic + system audio
@@ -254,7 +243,7 @@ class AudioRecorder: ObservableObject {
     /// If the system-audio file is missing or empty, the mic recording is copied verbatim.
     /// Raw stems are retained next to the final file so speaker matching can
     /// infer whether a diarized voice came mostly from mic or system audio.
-    private static func produceFinalMix(micURL: URL, sysURL: URL?, finalURL: URL) async {
+    nonisolated static func produceFinalMix(micURL: URL, sysURL: URL?, finalURL: URL) throws -> Bool {
         let fm = FileManager.default
         let sysSummary: AudioEnergySummary? = {
             guard let u = sysURL else { return nil }
@@ -266,39 +255,36 @@ class AudioRecorder: ObservableObject {
         if let sysSummary {
             debugLog("[AudioRecorder] System stem energy: duration=\(String(format: "%.2f", sysSummary.duration))s rms=\(String(format: "%.6f", sysSummary.rms)) peak=\(String(format: "%.6f", sysSummary.peak)) active=\(String(format: "%.3f", sysSummary.activeRatio))")
         }
-        let hasSys = sysSummary?.hasAudibleContent ?? false
-
-        if !hasSys {
-            // No system audio — copy mic.wav → final.wav and keep the stem.
-            _ = try? fm.removeItem(at: finalURL)
-            do { try fm.copyItem(at: micURL, to: finalURL) } catch {
-                debugLog("[AudioRecorder] copy mic → final failed: \(error)")
+        // Only publish complete files. Leave both original stems available on failure.
+        let temp = finalURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).wav")
+        defer { try? fm.removeItem(at: temp) }
+        if let sysURL, sysSummary?.hasAudibleContent == true {
+            do {
+                try autoreleasepool {
+                    try mix(micURL: micURL, sysURL: sysURL, finalURL: temp)
+                }
+                try fm.moveItem(at: temp, to: finalURL)
+                return false
+            } catch {
+                debugLog("[AudioRecorder] Mix failed, falling back to mic: \(error)")
             }
-            return
         }
-
-        // Mix using AVAudioEngine offline rendering.
-        do {
-            try await Self.mix(micURL: micURL, sysURL: sysURL!, finalURL: finalURL)
-        } catch {
-            debugLog("[AudioRecorder] offline mix failed, falling back to mic only: \(error)")
-            _ = try? fm.removeItem(at: finalURL)
-            try? fm.copyItem(at: micURL, to: finalURL)
-        }
+        try fm.copyItem(at: micURL, to: finalURL)
+        return true
     }
 
-    private static func mix(micURL: URL, sysURL: URL, finalURL: URL) async throws {
+    nonisolated private static func mix(micURL: URL, sysURL: URL, finalURL: URL) throws {
         let micFile = try AVAudioFile(forReading: micURL)
         let sysFile = try AVAudioFile(forReading: sysURL)
 
         // Final format: same as existing pipeline — 16kHz mono.
         let targetSR: Double = 16_000
-        let outFormat = AVAudioFormat(
+        guard let outFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: targetSR,
             channels: 1,
             interleaved: false
-        )!
+        ) else { throw RecorderError.failedToMix }
         let writeSettings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: targetSR,
@@ -307,7 +293,6 @@ class AudioRecorder: ObservableObject {
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
         ]
-        _ = try? FileManager.default.removeItem(at: finalURL)
         let outFile = try AVAudioFile(forWriting: finalURL, settings: writeSettings)
 
         let micMono = try Self.readAndResample(file: micFile, to: outFormat)
@@ -337,9 +322,10 @@ class AudioRecorder: ObservableObject {
             mixPtr[i] = v
         }
         try outFile.write(from: mixed)
+        if #available(macOS 15, *) { outFile.close() }
     }
 
-    private static func systemMixGain(mic: AVAudioPCMBuffer, system: AVAudioPCMBuffer) -> Float {
+    nonisolated private static func systemMixGain(mic: AVAudioPCMBuffer, system: AVAudioPCMBuffer) -> Float {
         let micStats = bufferStats(mic)
         let systemStats = bufferStats(system)
         guard systemStats.rms > 0.0002, systemStats.peak > 0.0005 else { return 1 }
@@ -350,7 +336,7 @@ class AudioRecorder: ObservableObject {
         return min(max(1, rmsGain), min(4, peakLimitedGain))
     }
 
-    private static func bufferStats(_ buffer: AVAudioPCMBuffer) -> (rms: Float, peak: Float) {
+    nonisolated private static func bufferStats(_ buffer: AVAudioPCMBuffer) -> (rms: Float, peak: Float) {
         guard let data = buffer.floatChannelData else { return (0, 0) }
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
@@ -371,50 +357,55 @@ class AudioRecorder: ObservableObject {
         return (sqrt(sumSq / Float(count)), peak)
     }
 
-    private static func readAndResample(file: AVAudioFile, to outFormat: AVAudioFormat) throws -> AVAudioPCMBuffer {
+    nonisolated private static func readAndResample(file: AVAudioFile, to outFormat: AVAudioFormat) throws -> AVAudioPCMBuffer {
         let inFormat = file.processingFormat
-        let frameCount = AVAudioFrameCount(file.length)
-        guard frameCount > 0 else {
-            return AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 1)!
-        }
-        guard let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: frameCount) else {
-            throw RecorderError.failedToMix
-        }
-        try file.read(into: input)
-
-        if inFormat.sampleRate == outFormat.sampleRate && inFormat.channelCount == 1 {
-            return input
-        }
-
-        guard let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+        guard let frameCount = AVAudioFrameCount(exactly: file.length), frameCount > 0 else {
             throw RecorderError.failedToMix
         }
         let ratio = outFormat.sampleRate / inFormat.sampleRate
-        let outCapacity = AVAudioFrameCount(Double(frameCount) * ratio + 1024)
-        guard let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outCapacity) else {
+        let capacity = Double(frameCount) * ratio + 1024
+        guard capacity > 0, capacity <= Double(UInt32.max),
+              let converter = AVAudioConverter(from: inFormat, to: outFormat),
+              let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: 4096),
+              let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(capacity)) else {
             throw RecorderError.failedToMix
         }
-        var consumed = false
-        var convError: NSError?
-        let status = converter.convert(to: output, error: &convError) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .endOfStream
-                return nil
+
+        // AVAudioFile may return fewer frames than requested before EOF. Feed
+        // the converter in chunks, including the last partial buffer.
+        var remaining = frameCount
+        var readError: Error?
+        var conversionError: NSError?
+        let status = converter.convert(to: output, error: &conversionError) { requested, state in
+            do {
+                guard remaining > 0 else {
+                    state.pointee = .endOfStream
+                    return nil
+                }
+                try file.read(into: input, frameCount: min(requested, input.frameCapacity, remaining))
+                remaining -= input.frameLength
+                if input.frameLength > 0 {
+                    state.pointee = .haveData
+                    return input
+                }
+            } catch {
+                readError = error
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return input
+            state.pointee = .endOfStream
+            return nil
         }
-        if status == .error {
-            throw convError ?? RecorderError.failedToMix
+        if let readError { throw readError }
+        guard status != .error, remaining == 0, output.frameLength > 0 else {
+            throw conversionError ?? RecorderError.failedToMix
         }
         return output
     }
 
     enum RecorderError: LocalizedError {
-        case alreadyRecording, failedToStart, failedToMix
+        case alreadyRecording, notRecording, failedToStart, failedToMix
         var errorDescription: String? {
             switch self {
+            case .notRecording: return "No recording is active"
             case .alreadyRecording: return "Already recording"
             case .failedToStart: return "Failed to start audio recording"
             case .failedToMix: return "Failed to mix mic and system audio"
@@ -427,7 +418,7 @@ class AudioRecorder: ObservableObject {
 
 /// Microphone capture using AVAudioEngine with the voice-processing input
 /// node enabled. Engages Apple's acoustic echo cancellation + noise
-/// suppression — same engine FaceTime/Zoom use internally — so when the
+/// suppression so that when the
 /// user is on a call without headphones, the remote participants' voices
 /// coming back through the mic are subtracted before reaching the file.
 ///
@@ -487,7 +478,10 @@ final class VoiceProcessedMicCapture: @unchecked Sendable {
             AVLinearPCMIsBigEndianKey: false,
         ]
         let f = try AVAudioFile(forWriting: outputURL, settings: writeSettings)
-        let conv = AVAudioConverter(from: inputFormat, to: f.processingFormat)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let conv = AVAudioConverter(from: inputFormat, to: f.processingFormat) else {
+            throw AudioRecorder.RecorderError.failedToStart
+        }
 
         lock.lock()
         self.file = f
@@ -531,7 +525,7 @@ final class VoiceProcessedMicCapture: @unchecked Sendable {
         var convError: NSError?
         let status = conv.convert(to: outBuf, error: &convError) { _, outStatus in
             if consumed {
-                outStatus.pointee = .endOfStream
+                outStatus.pointee = .noDataNow
                 return nil
             }
             consumed = true

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SpeakerMatchingCore
 
@@ -5,6 +6,9 @@ import SpeakerMatchingCore
 class RecordingStore: ObservableObject {
     @Published var recordings: [RecordingEntry] = []
 
+    @Published var errorMessage: String?
+    private(set) var isReadOnly = false
+    private var needsSave = false
     private var pendingSaveWork: DispatchWorkItem?
     private let saveDebounceInterval: TimeInterval = 0.2
 
@@ -17,50 +21,66 @@ class RecordingStore: ObservableObject {
 
     /// Schedule a debounced save. Multiple rapid mutations coalesce into one write.
     private func scheduleSave() {
+        needsSave = true
         pendingSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in self?.save() }
+            self?.flush()
         }
         pendingSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + saveDebounceInterval, execute: work)
     }
 
     /// Force-flush any pending debounced save immediately. Call on app quit.
-    func flush() {
+    @discardableResult
+    func flush() -> Bool {
+        guard needsSave else { return !isReadOnly }
         pendingSaveWork?.cancel()
         pendingSaveWork = nil
-        save()
+        return save()
     }
 
     func load() {
-        let dir = URL(fileURLWithPath: Preferences.shared.recordingsPath)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
-            scanForOrphanRecordings()
-            return
-        }
+        let dir = indexURL.deletingLastPathComponent()
+        errorMessage = nil
+        recordings = []
+        isReadOnly = false
         do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard FileManager.default.fileExists(atPath: indexURL.path) else {
+                scanForOrphanRecordings()
+                return
+            }
             let data = try Data(contentsOf: indexURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            recordings = try decoder.decode([RecordingEntry].self, from: data)
+            let entries = try decoder.decode([RecordingEntry].self, from: data)
+            guard entries.allSatisfy(\.hasValidFilename), Set(entries.map(\.id)).count == entries.count else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            recordings = entries
             scanForOrphanRecordings()
         } catch {
-            print("Failed to load recordings index: \(error)")
-            scanForOrphanRecordings()
+            // Never replace an unreadable index with a scan of audio files.
+            isReadOnly = true
+            errorMessage = "Cannot open the recordings index. Choose another folder or restore the index. \(error.localizedDescription)"
         }
     }
 
-    func save() {
+    @discardableResult
+    func save() -> Bool {
+        guard !isReadOnly else { return false }
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = .prettyPrinted
             let data = try encoder.encode(recordings)
             try data.write(to: indexURL, options: .atomic)
+            needsSave = false
+            return true
         } catch {
-            print("Failed to save recordings index: \(error)")
+            needsSave = true
+            errorMessage = "Cannot save the recordings index. \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -71,7 +91,7 @@ class RecordingStore: ObservableObject {
         scheduleSave()
     }
 
-    func update(id: String, transcript: String? = nil, status: String? = nil, duration: Double? = nil, language: String?? = nil, notes: String?? = nil, rawSegmentsJSON: String?? = nil, unresolvedSpeakersJSON: String?? = nil, mergedSegmentsJSON: String?? = nil) {
+    func update(id: String, transcript: String? = nil, status: String? = nil, duration: Double? = nil, language: String?? = nil, notes: String?? = nil, rawSegmentsJSON: String?? = nil, unresolvedSpeakersJSON: String?? = nil, mergedSegmentsJSON: String?? = nil, micOnly: Bool? = nil) {
         guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
         if let t = transcript { recordings[idx].transcript = t }
         if let s = status { recordings[idx].status = s }
@@ -81,6 +101,7 @@ class RecordingStore: ObservableObject {
         if let r = rawSegmentsJSON { recordings[idx].rawSegmentsJSON = r }
         if let u = unresolvedSpeakersJSON { recordings[idx].unresolvedSpeakersJSON = u }
         if let m = mergedSegmentsJSON { recordings[idx].mergedSegmentsJSON = m }
+        if let micOnly { recordings[idx].micOnly = micOnly }
         scheduleSave()
     }
 
@@ -91,19 +112,27 @@ class RecordingStore: ObservableObject {
     }
 
     /// Delete only audio files; keep the recording entry with transcript
-    func deleteAudioFile(for entry: RecordingEntry) {
-        for url in audioFileURLs(for: entry) {
-            try? FileManager.default.removeItem(at: url)
+    @discardableResult
+    func deleteAudioFile(for entry: RecordingEntry) -> Bool {
+        guard entry.hasValidFilename, !isReadOnly else { return false }
+        let fm = FileManager.default
+        do {
+            for url in audioFileURLs(for: entry) where fm.fileExists(atPath: url.path) {
+                guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                try fm.removeItem(at: url)
+            }
+            objectWillChange.send()
+            return true
+        } catch {
+            errorMessage = "Cannot delete audio. \(error.localizedDescription)"
+            return false
         }
-        // Duration is preserved so the user still sees the original length
-        scheduleSave()
     }
 
-    /// Remove the recording entirely (audio files + index entry)
     func remove(_ entry: RecordingEntry) {
-        for url in audioFileURLs(for: entry) {
-            try? FileManager.default.removeItem(at: url)
-        }
+        guard deleteAudioFile(for: entry) else { return }
         recordings.removeAll { $0.id == entry.id }
         scheduleSave()
     }
@@ -113,6 +142,7 @@ class RecordingStore: ObservableObject {
     }
 
     func audioURL(for entry: RecordingEntry) -> URL? {
+        guard entry.hasValidFilename else { return nil }
         let url = URL(fileURLWithPath: Preferences.shared.recordingsPath)
             .appendingPathComponent(entry.filename)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
@@ -133,19 +163,30 @@ class RecordingStore: ObservableObject {
         var recoveredCount = 0
         for i in recordings.indices where recordings[i].status == "recording" {
             let url = dir.appendingPathComponent(recordings[i].filename)
-            if FileManager.default.fileExists(atPath: url.path) {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: url.path) {
+                let mic = AudioSourceStemURLs.expectedSiblings(for: url).microphoneURL
+                if Self.wavDuration(url: mic) > 0 {
+                    do {
+                        try fm.copyItem(at: mic, to: url)
+                        recordings[i].micOnly = true
+                    } catch { errorMessage = "Could not recover microphone audio. \(error.localizedDescription)" }
+                }
+            }
+            if fm.fileExists(atPath: url.path) {
                 recordings[i].duration = Self.wavDuration(url: url)
                 recordings[i].status = "recorded"
                 recoveredCount += 1
             }
         }
         // Recover entries that crashed mid-transcription.
-        // If they have a transcript (WhisperKit finished), promote to "transcribed_raw"
-        // so the diarization can resume without re-running the expensive ASR pass.
-        // Otherwise reset to "recorded" so user can retry from scratch.
+        // Only a timed checkpoint can resume diarization. A previous full transcript
+        // may also be present when re-transcription was interrupted.
         for i in recordings.indices where recordings[i].status == "transcribing" {
-            if recordings[i].transcript != nil {
+            if recordings[i].rawSegmentsJSON != nil {
                 recordings[i].status = "transcribed_raw"
+            } else if recordings[i].transcript != nil {
+                recordings[i].status = "transcribed"
             } else {
                 recordings[i].status = "recorded"
             }
@@ -161,28 +202,18 @@ class RecordingStore: ObservableObject {
         let days = Preferences.shared.retentionDays
         guard days > 0 else { return }
 
-        let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
+        guard let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else { return }
         let mode = Preferences.shared.retentionMode
         let expired = recordings.filter { $0.date < cutoff }
         guard !expired.isEmpty else { return }
 
-        let fm = FileManager.default
         for entry in expired {
-            // Always delete audio files, including mic/system stems.
-            for url in audioFileURLs(for: entry) {
-                try? fm.removeItem(at: url)
-            }
-
-            if mode == "all" {
-                // Also delete markdown (keyed by recordingID prefix) and remove from index
-                let meetingsDir = URL(fileURLWithPath: Preferences.shared.meetingsPath)
-                let prefix = entry.id + "-"
-                if let files = try? fm.contentsOfDirectory(at: meetingsDir, includingPropertiesForKeys: nil) {
-                    for file in files where file.pathExtension == "md" && file.lastPathComponent.hasPrefix(prefix) {
-                        try? fm.removeItem(at: file)
-                    }
-                }
+            guard deleteAudioFile(for: entry), mode == "all" else { continue }
+            do {
+                try MarkdownWriter.removePreviousExports(recordingID: entry.id)
                 recordings.removeAll { $0.id == entry.id }
+            } catch {
+                errorMessage = "Could not remove expired export. \(error.localizedDescription)"
             }
         }
         save()
@@ -199,11 +230,14 @@ class RecordingStore: ObservableObject {
         var changed = false
         let existingIDs = Set(recordings.map(\.id))
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd_HHmmss"
 
         for file in files where file.pathExtension == "wav" {
             let id = file.deletingPathExtension().lastPathComponent
-            if id.hasSuffix(".mic") || id.hasSuffix(".sys") { continue }
+            // Arbitrary files in a custom folder must never enter automatic retention.
+            guard id.range(of: #"^\d{8}_\d{6}(_[A-F0-9-]{36})?$"#, options: .regularExpression) != nil,
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
             if existingIDs.contains(id) { continue }
 
             let date = df.date(from: id) ?? ((try? file.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date())
@@ -231,17 +265,7 @@ class RecordingStore: ObservableObject {
     // MARK: - WAV Duration
 
     static func wavDuration(url: URL) -> Double {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return 0 }
-        defer { try? fh.close() }
-        guard let header = try? fh.read(upToCount: 44), header.count >= 44 else { return 0 }
-        let sampleRate = header.subdata(in: 24..<28).withUnsafeBytes { $0.load(as: UInt32.self) }
-        let bitsPerSample = header.subdata(in: 34..<36).withUnsafeBytes { $0.load(as: UInt16.self) }
-        let numChannels = header.subdata(in: 22..<24).withUnsafeBytes { $0.load(as: UInt16.self) }
-        guard sampleRate > 0, bitsPerSample > 0, numChannels > 0 else { return 0 }
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-        let dataSize = max(0, Int(fileSize) - 44)
-        let bytesPerSample = Int(bitsPerSample) / 8 * Int(numChannels)
-        guard bytesPerSample > 0 else { return 0 }
-        return Double(dataSize) / Double(bytesPerSample) / Double(sampleRate)
+        guard let file = try? AVAudioFile(forReading: url), file.processingFormat.sampleRate > 0 else { return 0 }
+        return max(0, Double(file.length) / file.processingFormat.sampleRate)
     }
 }

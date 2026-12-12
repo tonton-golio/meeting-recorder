@@ -1,110 +1,31 @@
-# Speaker Identification Experiments
+# Speaker identification experiments
 
-## Current Hypothesis
+The same speaker can sound different through a microphone and a call’s system audio. Meeting Recorder compares the energy of each speaker’s time windows in the two tracks. It treats the inferred source as a small adjustment to sample similarity.
 
-Most bad speaker-identification cases are likely caused by one or more of:
+| Comparison | Adjustment |
+| --- | --- |
+| Both microphone or both system | +0.02 |
+| Microphone versus system | −0.03 |
+| Mixed versus a single source | −0.01 |
+| Both mixed or either unknown | 0 |
 
-- Source mismatch: the same person sounds different through the local mic vs. captured system audio.
-- Mixed-channel contamination: the final mono WAV blends local mic leakage and remote call audio before diarization.
-- Library contamination: a person has samples from the wrong speaker or from a very different acoustic condition.
-- Threshold drift: one global auto-match threshold is too blunt once the People library contains both mic and system samples.
+Scores are clamped to the range 0–1. The highest adjusted score across a person’s samples is used for matching.
 
-## Implemented Guardrail
+## Reproduce the checks
 
-The recorder now keeps the raw side-channel stems next to the final mixed WAV while audio is retained:
+Run these commands from `swift/` with synthetic fixtures.
 
-```text
-20260415_120000.wav       # mixed file used for playback/transcription
-20260415_120000.mic.wav   # local microphone stem
-20260415_120000.sys.wav   # system-audio stem, when available
-```
-
-During diarization, each speaker cluster is scored against those stems. If one stem has clearly stronger energy for that speaker's windows, the speaker is tagged as `Mic` or `System`; otherwise it is tagged as `Mixed` or `Unknown`.
-
-Voice samples now store their capture source. Matching still uses max-over-samples cosine similarity, but applies a small source-aware adjustment:
-
-- Same source: small bonus.
-- Mic-vs-system mismatch: small penalty.
-- Mixed source: very small penalty.
-- Unknown source: no adjustment.
-
-This should reduce close-call false matches without blocking real cross-source matches when no better same-source sample exists.
-
-## Experiment 1: Source Audit
-
-Run a source audit on any newly recorded meeting:
-
-```bash
-cd swift
-swift run Experiments source-audit ~/.meeting-recorder/recordings/RECORDING_ID.wav
-```
-
-Output is written to:
-
-```text
-~/.meeting-recorder/test/results/source-audit-RECORDING_ID.txt
-```
-
-Review:
-
-- Whether local participants are tagged `Mic`.
-- Whether remote call participants are tagged `System`.
-- Whether `Mixed` speakers correspond to crosstalk, speakerphone leakage, or overlapping speech.
-- Pairwise speaker similarity, especially pairs above the auto-match threshold.
-
-## Automated Checks
-
-Run the lightweight source-matching checks:
-
-```bash
-cd swift
+```sh
 swift run SpeakerMatchingCoreChecks
+swift test
+swift run Experiments source-audit /path/to/fixtures/demo.wav
+swift run Experiments compare /path/to/fixtures/demo.wav
 ```
 
-These checks cover:
+The first two commands use no speech models. The source audit runs speaker identification on a mixed WAV and compares the matching `.mic.wav` and `.sys.wav` tracks. The comparison runs speaker identification alone and with speech recognition. Both experiments can download models and print the temporary report location.
 
-- Source-aware score adjustment and clamping.
-- Mic/system/mixed/unknown source classification.
-- Expected sibling stem filenames.
+## Evaluate a change
 
-## Experiment 2: Threshold Sweep
+Use labeled synthetic examples with separate microphone and system tracks. Include quiet speech, crosstalk, silence, and missing tracks. Record each expected speaker, inferred source, top score, and suggested label. Compare incorrect matches and missed matches at the same thresholds before and after the change.
 
-For 5-10 meetings, manually note the correct speaker for every prompted speaker. Track:
-
-- Candidate source (`Mic`, `System`, `Mixed`, `Unknown`).
-- Top match name and score.
-- Correct person.
-- Whether the old global threshold would have auto-matched incorrectly.
-- Whether the source-aware score changes the decision.
-
-Suggested CSV columns:
-
-```text
-recording_id,speaker_label,source,top_match,top_score,correct_person,old_decision,source_aware_decision
-```
-
-Use this to tune:
-
-- `autoMatchThreshold`
-- `recommendThreshold`
-- source bonus/penalty constants in `SpeakerMatchingCore`
-
-## Experiment 3: People Library Audit
-
-In Settings -> Speaker Matching, run "Analyze library" after adding several source-tagged samples per person.
-
-Look for:
-
-- Same-person mic-vs-mic scores.
-- Same-person system-vs-system scores.
-- Same-person mic-vs-system scores.
-- Different-person scores within the same source.
-
-If mic-vs-system scores are consistently lower, keep source-specific samples instead of averaging or over-lowering the global threshold.
-
-## Suggested Next Improvements
-
-1. Add a debug export that writes the threshold-sweep CSV automatically after each transcription.
-2. Add a People-sheet filter/grouping by sample source so contaminated or one-off system samples are easier to inspect.
-3. Consider source-specific thresholds once enough measurements exist, for example stricter auto-match on cross-source matches and more permissive matching within the same source.
-4. Run diarization separately on mic and system stems, then merge the speaker timelines. This is more invasive, but it may outperform diarizing the mixed WAV when both sides speak over each other.
+The default match threshold is 0.55 and the recommendation cutoff is 0.30. In **Settings → Speaker Matching**, **Analyze library** compares scores within a profile and across profiles. Treat its suggested threshold as a starting point. Check mislabeled samples before lowering the threshold.

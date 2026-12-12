@@ -5,7 +5,8 @@ source ./app-bundle.sh
 
 build_release "$@"
 
-mkdir -p .dmg-stage ../release
+release_dir="${RELEASE_DIR:-../release}"
+mkdir -p .dmg-stage "$release_dir"
 work=$(mktemp -d "$PWD/.dmg-stage/build.XXXXXX")
 payload="$work/payload"
 mount="$work/mount"
@@ -55,7 +56,8 @@ end run
 APPLESCRIPT
 }
 
-if hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$payload" -format UDRW "$image" &&
+if [[ "${DMG_LAYOUT:-finder}" != plain ]] &&
+    hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$payload" -format UDRW "$image" &&
     hdiutil attach -readwrite -nobrowse -mountpoint "$mount" "$image"; then
     mounted=true
     if ! set_finder_layout || [[ ! -f "$mount/.DS_Store" ]]; then
@@ -65,7 +67,7 @@ if hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$payload" -format UD
     mounted=false
 else
     # Some build environments allow file-based images but no virtual disks.
-    echo "Cannot mount a writable image. Using the default Finder layout." >&2
+    echo "Using the default Finder layout." >&2
     image="$work/plain.dmg"
     hdiutil makehybrid -hfs -hfs-volume-name "$APP_NAME" -hfs-openfolder "$payload" \
         -o "$image" "$payload"
@@ -73,5 +75,5 @@ fi
 
 hdiutil convert "$image" -format UDZO -o "$work/$name"
 hdiutil verify "$work/$name"
-mv -f "$work/$name" "../release/$name"
-echo "Created release/$name"
+mv -f "$work/$name" "$release_dir/$name"
+echo "Created $release_dir/$name"

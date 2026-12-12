@@ -47,6 +47,12 @@ struct RecordingEntry: Identifiable, Codable {
     /// segment timestamps and labels can no longer be trusted to match.
     /// Backward-compatible: old recordings without this field decode as nil.
     var mergedSegmentsJSON: String?
+    var micOnly: Bool?
+
+    var hasValidFilename: Bool {
+        !id.isEmpty && !id.contains("/") && filename == id + ".wav"
+            && !id.hasSuffix(".mic") && !id.hasSuffix(".sys")
+    }
 
     var dateFormatted: String {
         let f = DateFormatter()
@@ -55,7 +61,7 @@ struct RecordingEntry: Identifiable, Codable {
     }
 
     var durationFormatted: String {
-        let s = Int(duration)
+        let s = Int(exactly: duration.rounded(.towardZero)) ?? 0
         let m = s / 60
         let sec = s % 60
         if m > 0 { return "\(m)m \(String(format: "%02d", sec))s" }
@@ -63,12 +69,14 @@ struct RecordingEntry: Identifiable, Codable {
     }
 
     var audioFileExists: Bool {
+        guard hasValidFilename else { return false }
         let path = (Preferences.shared.recordingsPath as NSString)
             .appendingPathComponent(filename)
         return FileManager.default.fileExists(atPath: path)
     }
 
     var fileSizeBytes: Int64? {
+        guard hasValidFilename else { return nil }
         let path = (Preferences.shared.recordingsPath as NSString)
             .appendingPathComponent(filename)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
@@ -92,7 +100,7 @@ struct RecordingEntry: Identifiable, Codable {
 /// the case where diarization merged two real participants into one
 /// "Speaker N" cluster.
 ///
-/// `speaker` is the displayed name in the transcript ("Speaker 0", "Bas", …).
+/// `speaker` is the displayed name in the transcript ("Speaker 0", "Maya Chen", …).
 /// When it matches a Person's name, `personID` is set so the markdown
 /// wikilink resolves and so we know which Person to teach the matcher
 /// about when the segment is reassigned.
@@ -164,7 +172,7 @@ struct DetectedSpeaker: Identifiable {
     var captureSource: AudioCaptureSource  // inferred from mic/system stems
     var recommendations: [SpeakerRecommendation]  // top matches below auto-match threshold
 
-    var isHighConfidence: Bool { matchedPerson != nil && (matchScore ?? 0) >= 0.62 }
+    var isHighConfidence: Bool { matchedPerson != nil }
     var hasRecommendations: Bool { !recommendations.isEmpty }
 
     var matchPercentage: String? {

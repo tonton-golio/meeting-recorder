@@ -203,7 +203,7 @@ struct OnboardingView: View {
                 micDenied = !granted
                 if granted {
                     try? await Task.sleep(nanoseconds: 600_000_000)
-                    withAnimation { step = .voice }
+                    if step == .microphone { withAnimation { step = .voice } }
                 }
             }
         }
@@ -235,14 +235,14 @@ struct OnboardingView: View {
                 tipRow(icon: "person.wave.2", color: .purple,
                        title: "Speakers",
                        detail: "The app will recognize your voice. New speakers get prompted for a name.")
-                tipRow(icon: "menubar.rectangle", color: .secondary,
-                       title: "Menu bar",
-                       detail: "The app lives in your menu bar — close the window and it keeps running")
+                tipRow(icon: "macbook", color: .secondary,
+                       title: "macOS notch",
+                       detail: "Close the window and use the controls at the notch to keep recording.")
             }
             .frame(maxWidth: 420)
             .padding(.top, 4)
 
-            Button("Start Recording") {
+            Button("Done") {
                 finishOnboarding()
             }
             .buttonStyle(.borderedProminent)
@@ -509,8 +509,9 @@ struct VoiceRegistrationStep: View {
                 let name = userName.trimmingCharacters(in: .whitespaces)
                 await MainActor.run {
                     // Check if person already exists (e.g. from a retry)
-                    if let existing = state.peopleStore.people.first(where: { $0.name == name }) {
-                        state.peopleStore.addSampleFromFile(
+                    let saved: Bool
+                    if let existing = state.peopleStore.personWithName(name) {
+                        saved = state.peopleStore.addSampleFromFile(
                             to: existing,
                             existingClipURL: url,
                             duration: duration,
@@ -519,7 +520,7 @@ struct VoiceRegistrationStep: View {
                             captureSource: .microphone
                         )
                     } else {
-                        let _ = state.peopleStore.createPersonFromFile(
+                        saved = state.peopleStore.createPersonFromFile(
                             name: name,
                             existingClipURL: url,
                             duration: duration,
@@ -527,9 +528,15 @@ struct VoiceRegistrationStep: View {
                             qualityScore: quality,
                             captureSource: .microphone,
                             notes: "Created during onboarding"
-                        )
+                        ) != nil
                     }
-                    withAnimation { phase = .done }
+                    if saved {
+                        withAnimation { phase = .done }
+                    } else {
+                        try? FileManager.default.removeItem(at: url)
+                        errorMessage = state.peopleStore.errorMessage ?? "Could not save your voice profile."
+                        phase = .failed
+                    }
                     tempURL = nil
                 }
             } catch {

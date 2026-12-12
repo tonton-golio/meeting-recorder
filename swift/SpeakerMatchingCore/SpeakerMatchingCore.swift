@@ -206,13 +206,14 @@ private final class WindowedAudioEnergyAnalyzer {
         for window in windows {
             let startSeconds = max(0, window.lowerBound)
             let endSeconds = max(startSeconds, window.upperBound)
+            guard startSeconds.isFinite, startSeconds * sampleRate < Double(file.length) else { continue }
             var startFrame = AVAudioFramePosition(startSeconds * sampleRate)
-            let endFrame = min(AVAudioFramePosition(endSeconds * sampleRate), file.length)
+            let endFrame = AVAudioFramePosition(min(endSeconds * sampleRate, Double(file.length)))
             guard endFrame > startFrame else { continue }
 
             file.framePosition = startFrame
             while startFrame < endFrame {
-                let framesToRead = min(AVAudioFrameCount(4096), AVAudioFrameCount(endFrame - startFrame))
+                let framesToRead = AVAudioFrameCount(min(4096, endFrame - startFrame))
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
                     break
                 }
@@ -258,7 +259,7 @@ private final class WindowedAudioEnergyAnalyzer {
 
         while file.framePosition < file.length {
             let remaining = file.length - file.framePosition
-            let framesToRead = min(AVAudioFrameCount(4096), AVAudioFrameCount(remaining))
+            let framesToRead = AVAudioFrameCount(min(4096, remaining))
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
                 break
             }

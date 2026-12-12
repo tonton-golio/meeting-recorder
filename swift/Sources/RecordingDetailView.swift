@@ -10,34 +10,18 @@ struct RecordingDetailView: View {
     @State private var editingTitle = false
     @State private var editedTitle = ""
     @State private var showNotes = false
-    @State private var editedNotes = ""
     @State private var isEditingTranscript = false
-    @State private var editedTranscriptText = ""
     @State private var selectedSegmentIndices: Set<Int> = []
     @State private var showNewPersonSheet = false
     @State private var newPersonName = ""
 
-    private static var pendingNotesSave: DispatchWorkItem?
-    /// Captures the most recent unsaved notes payload so `flushPendingNotesSave`
-    /// can write it synchronously even after the work item is cancelled.
-    private static var pendingNotesValue: (() -> Void)?
-    private static func cancelNotesSave() {
-        pendingNotesSave?.cancel()
-        pendingNotesSave = nil
-        pendingNotesValue = nil
-    }
-    /// Run any pending debounced notes save immediately, so the note value is
-    /// persisted before the next operation (save, switch recording, etc.).
-    private static func flushPendingNotesSave() {
-        pendingNotesSave?.cancel()
-        pendingNotesSave = nil
-        pendingNotesValue?()
-        pendingNotesValue = nil
-    }
+    @ObservedObject private var player: AudioPlayer
 
-    private let speakerColors: [Color] = [
-        .blue, .purple, .orange, .teal, .pink, .indigo, .mint, .cyan
-    ]
+    init(state: AppState, entry: RecordingEntry) {
+        self.state = state
+        self.entry = entry
+        self.player = state.player
+    }
 
     private var markdownURL: URL? {
         let slug = MarkdownWriter.slugify(entry.title.isEmpty ? entry.id : entry.title)
@@ -54,7 +38,11 @@ struct RecordingDetailView: View {
                 Divider()
 
                 if !state.pendingSpeakers.isEmpty {
-                    SpeakerConfirmationView(state: state)
+                    ScrollView {
+                        SpeakerConfirmationView(state: state)
+                    }
+                    .frame(maxHeight: 220)
+                    .disabled(state.isBusy || isEditingTranscript)
                 }
 
                 if showNotes {
@@ -84,25 +72,12 @@ struct RecordingDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently removes the recording and all data.")
-        }
-        .onChange(of: state.selectedRecordingID) { _, _ in
-            // Commit any in-flight transcript edit before swapping recordings,
-            // otherwise edits are silently discarded.
-            if isEditingTranscript { commitTranscriptEdit() }
-            // Flush any pending debounced notes save so we don't lose keystrokes.
-            Self.flushPendingNotesSave()
-            editingTitle = false
-            isEditingTranscript = false
-            selectedSegmentIndices = []
-            editedNotes = entry.notes ?? ""
+            Text("This removes the recording and its audio, transcript and notes. Markdown exports are kept.")
         }
         .sheet(isPresented: $showNewPersonSheet) {
             newPersonSheet
         }
-        .onAppear {
-            editedNotes = entry.notes ?? ""
-        }
+        .disabled(state.isReassigning)
     }
 
     // MARK: - Header
@@ -199,7 +174,6 @@ struct RecordingDetailView: View {
 
             Button {
                 showNotes.toggle()
-                if showNotes { editedNotes = entry.notes ?? "" }
             } label: {
                 Label("Notes", systemImage: showNotes ? "note.text" : "note.text.badge.plus")
             }
@@ -221,6 +195,7 @@ struct RecordingDetailView: View {
                 .disabled(markdownURL == nil)
                 Divider()
                 Button("Delete audio file") { showingDeleteConfirm = true }
+                    .disabled(!entry.audioFileExists)
                 Divider()
                 Button("Remove entirely", role: .destructive) { showingRemoveConfirm = true }
             } label: {
@@ -228,6 +203,7 @@ struct RecordingDetailView: View {
                     .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
+            .disabled(state.isBusy)
             .frame(width: 24)
         }
         .padding(.horizontal, 20)
@@ -271,22 +247,14 @@ struct RecordingDetailView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
-            TextEditor(text: $editedNotes)
+            TextEditor(text: Binding(
+                get: { entry.notes ?? "" },
+                set: { state.updateNotes(entry, to: $0) }
+            ))
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 16)
                 .frame(minHeight: 60, maxHeight: 120)
-                .onChange(of: editedNotes) { _, newValue in
-                    Self.cancelNotesSave()
-                    let commit: () -> Void = {
-                        state.updateNotes(entry, to: newValue)
-                        Self.pendingNotesValue = nil
-                    }
-                    Self.pendingNotesValue = commit
-                    let work = DispatchWorkItem(block: commit)
-                    Self.pendingNotesSave = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
-                }
         }
     }
 
@@ -299,20 +267,16 @@ struct RecordingDetailView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !state.transcript.isEmpty {
+                if isEditingTranscript || !state.transcript.isEmpty {
                     Button {
-                        if isEditingTranscript {
-                            commitTranscriptEdit()
-                        }
                         isEditingTranscript.toggle()
-                        if isEditingTranscript {
-                            editedTranscriptText = state.transcript
-                        }
+                        selectedSegmentIndices = []
                     } label: {
                         Label(isEditingTranscript ? "Done" : "Edit", systemImage: isEditingTranscript ? "checkmark.circle" : "pencil")
                             .foregroundStyle(isEditingTranscript ? Color.accentColor : Color.secondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(state.isBusy || (entry.status == "transcribed_raw" && entry.rawSegmentsJSON != nil))
                     .help(isEditingTranscript ? "Finish editing" : "Edit transcript")
 
                     Button {
@@ -333,7 +297,16 @@ struct RecordingDetailView: View {
 
             Divider()
 
-            if state.transcript.isEmpty {
+            if isEditingTranscript {
+                TextEditor(text: Binding(
+                    get: { state.transcript },
+                    set: { state.editTranscript($0, for: entry.id) }
+                ))
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            } else if state.transcript.isEmpty {
                 VStack(spacing: 10) {
                     Spacer()
                     if state.transcribeStep == .running {
@@ -369,12 +342,6 @@ struct RecordingDetailView: View {
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isEditingTranscript {
-                TextEditor(text: $editedTranscriptText)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
             } else if let segments = state.loadPersistedSegments(for: entry), !segments.isEmpty {
                 if !selectedSegmentIndices.isEmpty {
                     reassignToolbar(selected: selectedSegmentIndices.count)
@@ -384,6 +351,7 @@ struct RecordingDetailView: View {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(segments) { seg in
                             reassignableRow(seg)
+                                .disabled(state.isTranscribing)
                         }
                     }
                     .padding(.vertical, 12)
@@ -406,21 +374,6 @@ struct RecordingDetailView: View {
                 playerBar
             }
         }
-    }
-
-    // MARK: - Transcript Editing
-
-    private func commitTranscriptEdit() {
-        guard editedTranscriptText != state.transcript else { return }
-        state.transcript = editedTranscriptText
-        if let id = state.selectedRecordingID {
-            state.recordingStore.update(id: id, transcript: editedTranscriptText)
-            // Free-text edits invalidate per-segment timing/labels — drop the
-            // snapshot so the reassignment UI doesn't operate on stale data.
-            state.invalidateSegmentSnapshot(for: id)
-        }
-        selectedSegmentIndices = []
-        state.markDirty()
     }
 
     // MARK: - Transcript Parsing & Display
@@ -475,7 +428,7 @@ struct RecordingDetailView: View {
             }
 
             // Plain text fallback
-            return TranscriptSegment(timestamp: "", speaker: "", text: firstLine)
+            return TranscriptSegment(timestamp: "", speaker: "", text: block)
         }
     }
 
@@ -499,7 +452,7 @@ struct RecordingDetailView: View {
                         } label: {
                             Text(seg.timestamp)
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                         .help("Play from \(seg.timestamp)")
@@ -516,8 +469,7 @@ struct RecordingDetailView: View {
     }
 
     private func colorFor(speaker: String) -> Color {
-        let hash = abs(speaker.hashValue)
-        return speakerColors[hash % speakerColors.count]
+        AvatarCircle.color(for: speaker)
     }
 
     // MARK: - Reassignable Transcript Rows
@@ -542,7 +494,7 @@ struct RecordingDetailView: View {
                     } label: {
                         Text(timestamp)
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                     .help("Play from \(timestamp)")
@@ -698,20 +650,21 @@ struct RecordingDetailView: View {
     }
 
     private func formatTimestamp(_ seconds: Double) -> String {
-        let m = Int(seconds) / 60
-        let s = Int(seconds) % 60
+        let total = Int(exactly: seconds.rounded(.towardZero)) ?? 0
+        let m = total / 60
+        let s = total % 60
         return String(format: "%02d:%02d", m, s)
     }
 
     private func seekToSeconds(_ seconds: Double) {
         guard let url = state.recordingStore.audioURL(for: entry) else { return }
-        if state.player.totalDuration <= 0 {
-            state.player.load(url: url)
+        if player.totalDuration <= 0 {
+            player.load(url: url)
         }
-        guard state.player.totalDuration > 0 else { return }
-        let fraction = max(0, min(1, seconds / state.player.totalDuration))
-        state.player.seek(to: fraction)
-        state.player.resume()
+        guard player.totalDuration > 0 else { return }
+        let fraction = max(0, min(1, seconds / player.totalDuration))
+        player.seek(to: fraction)
+        player.resume()
     }
 
     /// Seek the audio player to the given MM:SS (or H:MM:SS) timestamp and start playing.
@@ -732,13 +685,13 @@ struct RecordingDetailView: View {
         // Load on first use so totalDuration is known. `load` leaves the player
         // ready but paused, so seek + resume plays from the desired position
         // (calling `play(url:)` would reset to 0 — wrong for tap-to-seek).
-        if state.player.totalDuration <= 0 {
-            state.player.load(url: url)
+        if player.totalDuration <= 0 {
+            player.load(url: url)
         }
-        guard state.player.totalDuration > 0 else { return }
-        let fraction = max(0, min(1, seconds / state.player.totalDuration))
-        state.player.seek(to: fraction)
-        state.player.resume()
+        guard player.totalDuration > 0 else { return }
+        let fraction = max(0, min(1, seconds / player.totalDuration))
+        player.seek(to: fraction)
+        player.resume()
     }
 
     // MARK: - Player Bar
@@ -748,7 +701,7 @@ struct RecordingDetailView: View {
             GeometryReader { geo in
                 let trackHeight: CGFloat = 6
                 let thumbSize: CGFloat = 14
-                let progress = max(0, min(1, state.player.progress))
+                let progress = max(0, min(1, player.progress))
                 let thumbX = geo.size.width * progress
 
                 ZStack(alignment: .leading) {
@@ -767,14 +720,14 @@ struct RecordingDetailView: View {
                 .frame(height: max(trackHeight, thumbSize))
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    if state.player.totalDuration <= 0 {
+                    if player.totalDuration <= 0 {
                         if let url = state.recordingStore.audioURL(for: entry) {
-                            state.player.load(url: url)
+                            player.load(url: url)
                         }
-                        guard state.player.totalDuration > 0 else { return }
+                        guard player.totalDuration > 0 else { return }
                     }
                     let fraction = value.location.x / geo.size.width
-                    state.player.seek(to: max(0, min(1, fraction)))
+                    player.seek(to: max(0, min(1, fraction)))
                 })
                 .onHover { inside in
                     if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
@@ -785,22 +738,22 @@ struct RecordingDetailView: View {
             .onChange(of: entry.id) { _, _ in autoLoadAudioForPlayer() }
 
             HStack {
-                Text(state.player.currentTimeFormatted)
+                Text(player.currentTimeFormatted)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
 
                 Spacer()
 
                 Button {
-                    if state.player.isPlaying {
-                        state.player.pause()
-                    } else if state.player.progress > 0 && state.player.progress < 1 {
-                        state.player.resume()
+                    if player.isPlaying {
+                        player.pause()
+                    } else if player.progress > 0 && player.progress < 1 {
+                        player.resume()
                     } else if let url = state.recordingStore.audioURL(for: entry) {
-                        state.player.play(url: url)
+                        player.play(url: url)
                     }
                 } label: {
-                    Image(systemName: state.player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
                         .foregroundStyle(Color.accentColor)
                 }
@@ -808,7 +761,7 @@ struct RecordingDetailView: View {
 
                 Spacer()
 
-                Text(state.player.totalDurationFormatted)
+                Text(player.totalDurationFormatted)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
@@ -822,10 +775,10 @@ struct RecordingDetailView: View {
     /// before pressing Play. Skipped if the player is currently playing
     /// (would cancel that session).
     private func autoLoadAudioForPlayer() {
-        guard !state.player.isPlaying else { return }
-        guard state.player.totalDuration <= 0 else { return }
+        guard !player.isPlaying else { return }
+        guard player.totalDuration <= 0 else { return }
         if let url = state.recordingStore.audioURL(for: entry) {
-            state.player.load(url: url)
+            player.load(url: url)
         }
     }
 
@@ -833,8 +786,8 @@ struct RecordingDetailView: View {
 
     private var actionBar: some View {
         HStack(spacing: 8) {
-            if !state.statusMessage.isEmpty {
-                Text(state.statusMessage)
+            if !state.statusMessage.isEmpty || !player.errorMessage.isEmpty {
+                Text(state.statusMessage.isEmpty ? player.errorMessage : state.statusMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -859,7 +812,7 @@ struct RecordingDetailView: View {
             .controlSize(.small)
             .help("Transcription language for this recording")
 
-            if entry.status == "transcribed_raw" && entry.audioFileExists {
+            if entry.status == "transcribed_raw" && entry.rawSegmentsJSON != nil && entry.audioFileExists {
                 Button {
                     Task { await state.completeDiarization() }
                 } label: {
@@ -874,7 +827,7 @@ struct RecordingDetailView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(state.transcribeStep == .running)
+                .disabled(state.isBusy || isEditingTranscript)
             }
 
             Button {
@@ -894,13 +847,11 @@ struct RecordingDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(state.transcribeStep == .running || !entry.audioFileExists)
+            .disabled(state.isBusy || isEditingTranscript || !entry.audioFileExists)
 
             Button {
-                // Flush any pending debounced notes save so the markdown gets the freshest notes.
-                if isEditingTranscript { commitTranscriptEdit() }
-                Self.flushPendingNotesSave()
-                Task { await state.runSave() }
+                isEditingTranscript = false
+                state.runSave()
             } label: {
                 if state.saveStep == .running {
                     HStack(spacing: 4) {
@@ -916,7 +867,7 @@ struct RecordingDetailView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .tint(state.saveStep == .done ? .green : nil)
-            .disabled(state.transcript.isEmpty || state.saveStep == .running)
+            .disabled(state.transcript.isEmpty || state.isBusy || state.saveStep == .running)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)

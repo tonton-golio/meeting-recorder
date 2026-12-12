@@ -12,7 +12,7 @@ import ScreenCaptureKit
 final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var audioFile: AVAudioFile?
-    private let sampleQueue = DispatchQueue(label: "gg.anton.meeting-recorder.sck-audio")
+    private let sampleQueue = DispatchQueue(label: "MeetingRecorder.systemAudio")
     private(set) var outputURL: URL?
     private(set) var isRunning = false
     private var didSeeAnySamples = false
@@ -29,7 +29,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called when the stream appears to be running but audio capture itself is unhealthy.
     var onCaptureIssueDetected: ((String) -> Void)?
 
-    private var sampleWatchdog: Task<Void, Never>?
+    private var acceptingSamples = true
 
     struct CaptureReport {
         let callbackCount: Int
@@ -81,7 +81,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         debugLog("[SystemAudioCapture] Starting — requesting shareable content...")
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         debugLog("[SystemAudioCapture] Got content: \(content.displays.count) displays, \(content.applications.count) apps")
-        guard let display = Self.preferredDisplay(from: content) else {
+        guard let display = await Self.preferredDisplay(from: content) else {
             throw CaptureError.noDisplays
         }
         debugLog("[SystemAudioCapture] Selected display \(display.displayID) for capture filter")
@@ -111,31 +111,28 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // Watchdog: if no audio samples arrive within 4 seconds, the stream is
         // silently failing (common with stale TCC grants from ad-hoc re-signing).
-        sampleWatchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard let self, self.isRunning else { return }
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, self.acceptingSamples else { return }
             if self.callbackCount == 0 {
-                let message = "System audio stream started but no audio buffers arrived after 4 seconds"
-                debugLog("[SystemAudioCapture] WARNING: \(message)")
-                self.onCaptureIssueDetected?(message)
-            } else if self.pcmBufferCount == 0, self.conversionFailureCount > 0 {
-                let message = "System audio buffers arrived but PCM conversion is failing"
-                debugLog("[SystemAudioCapture] WARNING: \(message)")
-                self.onCaptureIssueDetected?(message)
+                self.onCaptureIssueDetected?("No system audio received after 4 seconds.")
+            } else if self.framesWritten == 0 {
+                self.onCaptureIssueDetected?("Could not save system audio.")
             }
         }
+        sampleQueue.asyncAfter(deadline: .now() + 4, execute: watchdog)
     }
 
     func stop() async {
-        sampleWatchdog?.cancel()
-        sampleWatchdog = nil
         guard let stream = stream else { return }
         do { try await stream.stopCapture() } catch {
             debugLog("[SystemAudioCapture] stopCapture error: \(error)")
         }
         isRunning = false
         self.stream = nil
-        audioFile = nil
+        sampleQueue.sync {
+            acceptingSamples = false
+            audioFile = nil
+        }
     }
 
     /// Returns true if at least one audio sample was seen during the capture.
@@ -164,6 +161,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var callbackCount = 0
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard acceptingSamples else { return }
         callbackCount += 1
         // Log first few callbacks to diagnose format issues
         if callbackCount <= 3 {
@@ -188,7 +186,6 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         pcmBufferCount += 1
-        framesWritten += Int(pcmBuffer.frameLength)
         if callbackCount <= 3 {
             debugLog("[SystemAudioCapture] pcmBuffer OK: frames=\(pcmBuffer.frameLength) channels=\(pcmBuffer.format.channelCount)")
         }
@@ -202,15 +199,18 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if audioFile == nil {
             do {
-                audioFile = try AVAudioFile(forWriting: outputURL, settings: pcmBuffer.format.settings)
-                sampleWatchdog?.cancel()
-                sampleWatchdog = nil
+                var settings = pcmBuffer.format.settings
+                settings[AVLinearPCMIsNonInterleaved] = false
+                audioFile = try AVAudioFile(forWriting: outputURL, settings: settings)
             } catch {
                 debugLog("[SystemAudioCapture] failed to create AVAudioFile: \(error)")
                 return
             }
         }
-        do { try audioFile?.write(from: pcmBuffer) } catch {
+        do {
+            try audioFile?.write(from: pcmBuffer)
+            framesWritten += Int(pcmBuffer.frameLength)
+        } catch {
             debugLog("[SystemAudioCapture] write error: \(error)")
         }
 
@@ -223,7 +223,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         debugLog("[SystemAudioCapture] stream stopped with error: \(error)")
-        isRunning = false
+        onCaptureIssueDetected?("System audio stopped unexpectedly.")
     }
 
     // MARK: - Helpers
@@ -239,7 +239,8 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
               ) else { return nil }
 
         let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(numSamples)) else {
+        guard numSamples > 0, let count = AVAudioFrameCount(exactly: numSamples),
+              let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count) else {
             return nil
         }
         pcm.frameLength = AVAudioFrameCount(numSamples)
@@ -265,7 +266,11 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
             blockBufferOut: &blockBuffer
         )
-        guard status == noErr else { return nil }
+        defer { withExtendedLifetime(blockBuffer) {} }
+        guard status == noErr, ablPtr.count == inputBufferCount,
+              (isFloat && bitsPerChannel == 32) || (!isFloat && bitsPerChannel == 16),
+              ablPtr.allSatisfy({ $0.mData != nil && Int($0.mDataByteSize) >=
+                  numSamples * (isNonInterleaved ? 1 : channelCount) * (bitsPerChannel / 8) }) else { return nil }
 
         guard let dstBuffers = pcm.floatChannelData else { return nil }
         let frames = Int(pcm.frameLength)
@@ -347,7 +352,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return min(1.0, peak)
     }
 
-    private static func preferredDisplay(from content: SCShareableContent) -> SCDisplay? {
+    @MainActor private static func preferredDisplay(from content: SCShareableContent) -> SCDisplay? {
         let displays = content.displays
         guard !displays.isEmpty else { return nil }
         let displayIDs = displays.map { String($0.displayID) }.joined(separator: ",")
@@ -368,7 +373,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return displays.first
     }
 
-    private static func displayIDContainingMouse() -> CGDirectDisplayID? {
+    @MainActor private static func displayIDContainingMouse() -> CGDirectDisplayID? {
         let mouse = NSEvent.mouseLocation
         for screen in NSScreen.screens where NSMouseInRect(mouse, screen.frame, false) {
             let key = NSDeviceDescriptionKey("NSScreenNumber")

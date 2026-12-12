@@ -3,6 +3,13 @@ import SwiftUI
 struct RecordingInProgressView: View {
     @ObservedObject var state: AppState
 
+    @ObservedObject private var recorder: AudioRecorder
+
+    init(state: AppState) {
+        self.state = state
+        self.recorder = state.recorder
+    }
+
     /// Live-bound to the in-progress recording's title. Edits are written
     /// straight back through `state.renameRecording` so the title sticks
     /// after stop without a separate "save" step.
@@ -44,15 +51,15 @@ struct RecordingInProgressView: View {
                     label: "Mic",
                     icon: "mic.fill",
                     color: .red,
-                    levels: state.recorder.micLevelHistory
+                    levels: recorder.micLevelHistory
                 )
 
-                if Preferences.shared.captureSystemAudio && state.recorder.systemAudioWarning == nil {
+                if Preferences.shared.captureSystemAudio && recorder.systemAudioWarning == nil {
                     AudioChannelView(
                         label: "System",
                         icon: "speaker.wave.2.fill",
                         color: .blue,
-                        levels: state.recorder.systemLevelHistory
+                        levels: recorder.systemLevelHistory
                     )
                 }
             }
@@ -67,10 +74,11 @@ struct RecordingInProgressView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.large)
+            .disabled(state.isStopping)
             .keyboardShortcut(".", modifiers: .command)
 
             // Amber warning when system audio capture failed
-            if state.recorder.systemAudioWarning != nil && Preferences.shared.captureSystemAudio {
+            if recorder.systemAudioWarning != nil && Preferences.shared.captureSystemAudio {
                 VStack(spacing: 6) {
                     Label("System audio not captured", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout.weight(.medium))

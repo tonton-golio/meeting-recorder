@@ -4,6 +4,10 @@ struct MainView: View {
     @ObservedObject var state: AppState
     @ObservedObject var recordingStore: RecordingStore
     @State private var searchText = ""
+    @State private var renameTarget: RecordingEntry?
+    @State private var newTitle = ""
+    @State private var deleteTarget: RecordingEntry?
+    @State private var audioOnly = false
 
     var body: some View {
         NavigationSplitView {
@@ -14,16 +18,36 @@ struct MainView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 760, minHeight: 500)
-        .onAppear {
-            state.isWindowOpen = true
-            NSApp.setActivationPolicy(.regular)
+        .alert("Rename recording", isPresented: Binding(
+            get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }
+        ), presenting: renameTarget) { entry in
+            TextField("Title", text: $newTitle)
+            Button("Rename") { state.renameRecording(entry, to: newTitle) }
+            Button("Cancel", role: .cancel) {}
         }
-        .onDisappear {
-            state.isWindowOpen = false
-            NSApp.setActivationPolicy(.accessory)
+        .alert(audioOnly ? "Delete audio?" : "Remove recording?", isPresented: Binding(
+            get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }
+        ), presenting: deleteTarget) { entry in
+            Button("Delete", role: .destructive) {
+                if audioOnly { state.deleteAudioFile(entry) } else { state.removeRecording(entry) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { entry in
+            Text(audioOnly ? "Keep the transcript and notes for “\(entry.title)”." :
+                "Remove “\(entry.title)” and its audio, transcript and notes. Markdown exports are kept.")
         }
-        .task {
-            state.bootstrap()
+        .onReceive(state.peopleStore.$errorMessage) { message in
+            if !state.showPeople, let message {
+                state.operationError = message
+            }
+        }
+        .alert("Meeting Recorder", isPresented: Binding(
+            get: { state.operationError != nil || recordingStore.errorMessage != nil },
+            set: { if !$0 { state.operationError = nil; recordingStore.errorMessage = nil } }
+        )) {
+            Button("OK") {}
+        } message: {
+            Text(state.operationError ?? recordingStore.errorMessage ?? "")
         }
         .sheet(isPresented: $state.showOnboarding) {
             OnboardingView(state: state)
@@ -33,8 +57,9 @@ struct MainView: View {
             SettingsSheet()
                 .environmentObject(state)
         }
+        .onChange(of: state.showPeople) { _, open in if open { state.player.pause() } }
         .sheet(isPresented: $state.showPeople) {
-            PeopleSheet(store: state.peopleStore, player: state.player, state: state)
+            PeopleSheet(store: state.peopleStore, state: state)
         }
         .background {
             // Cmd+R: toggle recording (window-level shortcut)
@@ -108,6 +133,7 @@ struct MainView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.large)
+            .disabled(state.isBusy || recordingStore.isReadOnly)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
@@ -128,20 +154,22 @@ struct MainView: View {
                                     .tag(entry.id)
                                     .contextMenu {
                                         Button("Rename") {
-                                            // Trigger rename by selecting and using detail header
-                                            state.selectRecording(entry)
+                                            newTitle = entry.title
+                                            renameTarget = entry
                                         }
                                         Button("Reveal in Finder") {
                                             revealInFinder(entry)
                                         }
                                         Divider()
                                         Button("Delete audio file") {
-                                            state.deleteAudioFile(entry)
+                                            audioOnly = true
+                                            deleteTarget = entry
                                         }
                                         .disabled(!entry.audioFileExists)
                                         Divider()
                                         Button("Delete recording", role: .destructive) {
-                                            state.removeRecording(entry)
+                                            audioOnly = false
+                                            deleteTarget = entry
                                         }
                                     }
                             }
@@ -150,6 +178,13 @@ struct MainView: View {
                 }
             }
             .listStyle(.sidebar)
+            .disabled(state.selectionLocked)
+            .overlay {
+                if filteredRecordings.isEmpty {
+                    Text(searchText.isEmpty ? "No recordings yet" : "No results")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
             .searchable(text: $searchText, placement: .sidebar, prompt: "Search recordings")
 
             // Footer
@@ -175,6 +210,7 @@ struct MainView: View {
                         }
                 }
                 .buttonStyle(.plain)
+                .disabled(state.selectionLocked)
                 .help(state.peopleStore.hasHealthIssues
                       ? "People — \(state.peopleStore.healthIssues.count) issue\(state.peopleStore.healthIssues.count == 1 ? "" : "s")"
                       : "People")
@@ -193,7 +229,7 @@ struct MainView: View {
             statusDot(entry)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(entry.title)
+                    Text(entry.title.isEmpty ? "Untitled" : entry.title)
                         .font(.body)
                         .lineLimit(1)
                     if matchedInTranscript(entry) {
@@ -240,6 +276,7 @@ struct MainView: View {
             RecordingInProgressView(state: state)
         } else if let entry = state.selectedRecording {
             RecordingDetailView(state: state, entry: entry)
+                .id(entry.id)
         } else {
             emptyState
         }
@@ -307,8 +344,8 @@ struct MainView: View {
     private var groupedRecordings: [(String, [RecordingEntry])] {
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
-        let yesterday = cal.date(byAdding: .day, value: -1, to: today)!
-        let weekAgo = cal.date(byAdding: .day, value: -7, to: today)!
+        let yesterday = cal.date(byAdding: .day, value: -1, to: today) ?? today
+        let weekAgo = cal.date(byAdding: .day, value: -7, to: today) ?? yesterday
 
         var groups: [(String, [RecordingEntry])] = []
         var t: [RecordingEntry] = [], y: [RecordingEntry] = [], w: [RecordingEntry] = [], o: [RecordingEntry] = []

@@ -4,9 +4,20 @@ import WhisperKit
 import FluidAudio
 import SpeakerMatchingCore
 
-let testClipPath = NSHomeDirectory() + "/.meeting-recorder/test/test-5min.wav"
-let resultsDir = NSHomeDirectory() + "/.meeting-recorder/test/results"
-try? FileManager.default.createDirectory(atPath: resultsDir, withIntermediateDirectories: true)
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard arguments.count == 2, ["capture-audit", "source-audit", "compare"].contains(arguments[0]) else {
+    print("Usage: swift run Experiments <capture-audit|source-audit|compare> <input.wav or capture directory>")
+    exit(2)
+}
+let inputURL = URL(fileURLWithPath: arguments[1])
+let resultsDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("MeetingRecorder-\(UUID().uuidString)").path
+do {
+    try FileManager.default.createDirectory(atPath: resultsDir, withIntermediateDirectories: true)
+} catch {
+    print("Cannot create report directory: \(error)")
+    exit(1)
+}
 
 func cleanText(_ text: String) -> String {
     var cleaned = text
@@ -56,19 +67,19 @@ func dbRatio(numerator: Double, denominator: Double) -> String {
     return String(format: "%+.1f dB", 20 * log10(numerator / denominator))
 }
 
-func runCaptureAudit(arguments: [String]) {
+func runCaptureAudit(target: URL) {
     let fm = FileManager.default
-    let recordingsDir = URL(fileURLWithPath: NSHomeDirectory() + "/.meeting-recorder/recordings")
-    let target = arguments.first.map { URL(fileURLWithPath: $0) } ?? recordingsDir
-
     let finalURLs: [URL]
     var isDir: ObjCBool = false
     if fm.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue {
-        let files = (try? fm.contentsOfDirectory(
+        guard let files = try? fm.contentsOfDirectory(
             at: target,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        )) ?? []
+        ) else {
+            print("Cannot read input directory")
+            exit(1)
+        }
         finalURLs = files
             .filter {
                 $0.pathExtension == "wav"
@@ -89,6 +100,10 @@ func runCaptureAudit(arguments: [String]) {
         exit(1)
     }
 
+    guard !finalURLs.isEmpty else {
+        print("No mixed WAV files found")
+        exit(1)
+    }
     var output = "System Audio Capture Audit\n"
     output += "Target: \(target.path)\n"
     output += "Files: \(finalURLs.count)\n\n"
@@ -135,6 +150,7 @@ func runCaptureAudit(arguments: [String]) {
     } catch {
         print("ERROR: could not save audit: \(error)")
         print(output)
+        exit(1)
     }
 }
 
@@ -169,7 +185,7 @@ func runSourceAudit(audioURL: URL) async {
 
         for speaker in speakers {
             let speakerSegments = result.segments.filter { $0.speakerId == speaker }
-            let windows = speakerSegments.map {
+            let windows = speakerSegments.filter { $0.endTimeSeconds > $0.startTimeSeconds }.map {
                 Double($0.startTimeSeconds)...Double($0.endTimeSeconds)
             }
             let report = AudioSourceEnergyClassifier.analyze(finalAudioURL: audioURL, windows: windows)
@@ -184,7 +200,7 @@ func runSourceAudit(audioURL: URL) async {
             let spks = db.keys.sorted()
             for i in 0..<spks.count {
                 for j in (i + 1)..<spks.count {
-                    let sim = cosineSimilarity(db[spks[i]]!, db[spks[j]]!)
+                    let sim = cosineSimilarity(db[spks[i]] ?? [], db[spks[j]] ?? [])
                     output += "Speaker \(spks[i]) vs \(spks[j]): \(String(format: "%.3f", sim))\n"
                 }
             }
@@ -208,24 +224,17 @@ func runSourceAudit(audioURL: URL) async {
 }
 
 Task {
-    let args = Array(CommandLine.arguments.dropFirst())
-    if args.first == "capture-audit" {
-        runCaptureAudit(arguments: Array(args.dropFirst()))
+    if arguments[0] == "capture-audit" {
+        runCaptureAudit(target: inputURL)
         exit(0)
     }
-
-    if args.first == "source-audit" {
-        guard args.count >= 2 else {
-            print("Usage: swift run Experiments source-audit /path/to/recording.wav")
-            exit(2)
-        }
-        await runSourceAudit(audioURL: URL(fileURLWithPath: args[1]))
+    if arguments[0] == "source-audit" {
+        await runSourceAudit(audioURL: inputURL)
         exit(0)
     }
-
-    let audioURL = URL(fileURLWithPath: testClipPath)
-    guard FileManager.default.fileExists(atPath: testClipPath) else {
-        print("ERROR: No test clip at \(testClipPath). Run the previous experiment first to create it.")
+    let audioURL = inputURL
+    guard FileManager.default.isReadableFile(atPath: audioURL.path) else {
+        print("Unable to read \(audioURL.path)")
         exit(1)
     }
 
@@ -268,7 +277,8 @@ Task {
                 output += "\n--- SPEAKER SIMILARITY ---\n"
                 for i in 0..<speakers.count {
                     for j in (i+1)..<speakers.count {
-                        let sim = cosineSimilarity(db[speakers[i]]!, db[speakers[j]]!)
+                        guard let a = db[speakers[i]], let b = db[speakers[j]] else { continue }
+                        let sim = cosineSimilarity(a, b)
                         output += "Speaker \(speakers[i]) vs \(speakers[j]): \(String(format: "%.3f", sim))\n"
                     }
                 }
@@ -303,28 +313,10 @@ Task {
         let wConfig = WhisperKitConfig(model: "openai_whisper-small", modelRepo: "argmaxinc/whisperkit-coreml")
         let whisper = try await WhisperKit(wConfig)
 
-        // Load audio as float array for WhisperKit
-        let inputFile = try AVAudioFile(forReading: audioURL)
-        let sourceSR = inputFile.processingFormat.sampleRate
-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-        let converter = AVAudioConverter(from: inputFile.processingFormat, to: targetFormat)!
-        let sourceBuffer = AVAudioPCMBuffer(pcmFormat: inputFile.processingFormat, frameCapacity: AVAudioFrameCount(inputFile.length))!
-        try inputFile.read(into: sourceBuffer)
-        let outputCapacity = AVAudioFrameCount(Double(sourceBuffer.frameLength) * 16000.0 / sourceSR) + 1024
-        let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity)!
-        var isDone = false
-        converter.convert(to: outputBuffer, error: nil) { _, outStatus in
-            if isDone { outStatus.pointee = .endOfStream; return nil }
-            isDone = true
-            outStatus.pointee = .haveData
-            return sourceBuffer
-        }
-        let samples = Array(UnsafeBufferPointer(start: outputBuffer.floatChannelData![0], count: Int(outputBuffer.frameLength)))
-
         print("  Transcribing...")
         let tStart = Date()
         let options = DecodingOptions(temperature: 0.0, temperatureFallbackCount: 5)
-        let wResults = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
+        let wResults = try await whisper.transcribe(audioPath: audioURL.path, decodeOptions: options)
         let tTime = Date().timeIntervalSince(tStart)
         print("  Transcription: \(String(format: "%.1f", tTime))s, \(wResults.first?.segments.count ?? 0) segments")
 
@@ -380,7 +372,7 @@ Task {
             let spks = db.keys.sorted()
             for i in 0..<spks.count {
                 for j in (i+1)..<spks.count {
-                    let sim = cosineSimilarity(db[spks[i]]!, db[spks[j]]!)
+                    let sim = cosineSimilarity(db[spks[i]] ?? [], db[spks[j]] ?? [])
                     output += "Speaker \(spks[i]) vs \(spks[j]): \(String(format: "%.3f", sim))\n"
                 }
             }
@@ -393,6 +385,7 @@ Task {
 
     } catch {
         print("  COMBINED ERROR: \(error)")
+        exit(1)
     }
 
     print("\n=== ALL EXPERIMENTS DONE ===")
