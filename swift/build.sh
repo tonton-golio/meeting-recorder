@@ -3,7 +3,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP_NAME="Meeting Recorder"
-BUNDLE_ID="com.simplyai.meeting-recorder"
+BUNDLE_ID="gg.anton.meeting-recorder"
 APP="/Applications/${APP_NAME}.app"
 BUILD_DIR=".build/release"
 

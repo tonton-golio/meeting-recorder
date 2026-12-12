@@ -12,7 +12,7 @@ import ScreenCaptureKit
 final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var audioFile: AVAudioFile?
-    private let sampleQueue = DispatchQueue(label: "com.simplyai.meeting-recorder.sck-audio")
+    private let sampleQueue = DispatchQueue(label: "gg.anton.meeting-recorder.sck-audio")
     private(set) var outputURL: URL?
     private(set) var isRunning = false
     private var didSeeAnySamples = false

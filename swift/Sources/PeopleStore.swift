@@ -423,8 +423,8 @@ class PeopleStore: ObservableObject {
 
     /// Default similarity below which `addSample` should warn the user that
     /// the new clip doesn't sound like this person's existing samples.
-    /// Raised from 0.30 to 0.45 after the "Andreas Golles" incident showed
-    /// 0.26–0.39 contaminated clips slipping through the old floor.
+    /// Raised from 0.30 to 0.45 after clips from a different speaker
+    /// scored 0.26–0.39 and some passed the old threshold.
     static let contaminationThreshold: Float = 0.45
 
     /// Max cosine similarity between `embedding` and the person's existing

@@ -71,9 +71,8 @@ struct SpeakerConfirmationRow: View {
     @State private var newName = ""
     @State private var snippetPlayer: SpeakerSnippetPlayer?
 
-    /// True when the typed name matches an existing person. Used to surface an
-    /// inline duplicate-name warning — direct prevention of the "Andreas Golles"
-    /// bug, where a duplicate Person was silently created.
+    /// Show an inline warning when the typed name already exists so
+    /// confirming a speaker doesn't silently create a duplicate person.
     private var duplicateMatch: Person? {
         state.peopleStore.personWithName(newName)
     }
