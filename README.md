@@ -1,85 +1,86 @@
 # Meeting Recorder
 
-Local-first macOS meeting recorder with on-device transcription and speaker recognition.
+Record both sides of a call from the macOS menu bar, review who said what, and save a timestamped Markdown transcript. Transcription and speaker matching run on your Mac.
 
 [![Build](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml/badge.svg)](https://github.com/tonton-golio/meeting-recorder/actions/workflows/build.yml)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-required-orange)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-## Features
+## Download
 
-- **Record mic + system audio** -- captures both sides of video calls via ScreenCaptureKit
-- **On-device transcription** -- WhisperKit (CoreML) with model sizes from tiny (75 MB) to large-v3 (2.9 GB)
-- **Speaker diarization** -- FluidAudio identifies who said what, with a learnable voice library that improves over time
-- **Source-aware speaker matching** -- uses retained mic/system stems to reduce close-call speaker mixups
-- **Obsidian-compatible output** -- structured markdown with YAML frontmatter and `[[wikilinks]]` for speaker pages
-- **Menu bar app** -- lives in the menu bar with a global hotkey (Ctrl+Opt+R) for quick recording
-- **Crash recovery** -- two-phase pipeline checkpoints expensive transcription work so crashes don't lose progress
-- **Auto-transcribe, auto-save** -- configurable automation with retention policies (7-90 days)
-- **Fully local** -- no cloud APIs, no internet required after initial model download
+[Download the latest release](https://github.com/tonton-golio/meeting-recorder/releases/latest) and choose the `.dmg` under **Assets**.
 
-## Requirements
+**Requirements** — An Apple Silicon Mac (M1 or later) running macOS 14 Sonoma or later. Connect to the internet for the first model downloads and when switching to a new model.
 
-- macOS 14+ (Sonoma)
-- Apple Silicon (M1 or later)
-- Xcode 15.3+ / Swift 5.10+ (for building from source)
-- No Apple Developer account needed (ad-hoc code signing)
+1. Open the downloaded DMG.
+2. Drag **Meeting Recorder** onto the **Applications** folder in the disk image.
+3. Eject the disk image and open **Meeting Recorder** from Applications.
 
-## Build & Install
+### First launch
 
-```bash
+The app is **ad-hoc signed and not notarized by Apple**. Only proceed if you trust the download and have verified its source.
+
+- In Finder, right-click **Meeting Recorder** in Applications and choose **Open**. Confirm if prompted.
+- If macOS blocks the app because it cannot verify the developer, go to **System Settings → Privacy & Security** after the first launch attempt. Click **Open Anyway**, then confirm. See [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+
+For a verified copy, the following Terminal command removes the quarantine attribute from this app. It bypasses the first-launch check.
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Meeting Recorder.app"
+```
+
+### Permissions
+
+| Permission | What it enables |
+| --- | --- |
+| Microphone | Required to record your voice or an in-person meeting. |
+| Screen & System Audio Recording (Screen Recording on some versions) | Optional. Captures sound from other apps, including remote participants. Without it, recording continues with the microphone alone. |
+| Notifications | Optional. Shows alerts when transcription starts or a file is saved. |
+
+If system audio is missing after granting permission, quit and reopen the app. macOS may ask for permissions again after an update.
+
+## Record and review
+
+1. Get everyone’s permission to record. Start and stop from the menu bar or use **Control–Option–R**.
+2. [WhisperKit](https://github.com/argmaxinc/WhisperKit) transcribes the audio on device. [FluidAudio](https://github.com/FluidInference/FluidAudio) separates speakers. The app uses the microphone and system audio tracks to help distinguish similar voices.
+3. Review speaker labels, correct mistakes, and optionally save voice samples in **People** for future meetings.
+4. Save the transcript as Markdown with YAML front matter and optional Obsidian links. Settings lets you choose the output folder, automatic transcription, automatic saving, and audio retention.
+
+The default data folder is `~/.meeting-recorder/`. The `recordings/` folder holds the index, mixed audio and separate tracks. The `people/` folder holds voice samples and speaker profiles. Saved Markdown goes to `meetings/` by default. Keep these folders private.
+
+## Build from source
+
+Use Xcode with Swift 6.2 or later for the pinned dependencies. Swift Package Manager downloads dependencies on the first build.
+
+```sh
 git clone https://github.com/tonton-golio/meeting-recorder.git
 cd meeting-recorder/swift
-./build.sh
-open -a "Meeting Recorder"
+swift build -c release --product MeetingRecorder
 ```
 
-The build script compiles via SPM, bundles a `.app`, ad-hoc signs it, and installs to `/Applications`. First build downloads dependencies and may take a few minutes.
+This compiles the executable in `.build/release/`. To build and install a developer copy, run `./build.sh` from `swift/`. **This replaces any existing `/Applications/Meeting Recorder.app`.** The script uses a local `MeetingRecorder Dev` signing identity if available and otherwise signs ad hoc.
 
-On first launch, macOS will prompt for two permissions:
-1. **Microphone** -- required for recording
-2. **Screen Recording** -- needed to capture system audio (the remote side of video calls). Optional: the app falls back to mic-only if denied.
+### Build the DMG
 
-## How it works
+From `swift/`, run the packaging script directly. It builds and signs a fresh app under `swift/.dmg-stage/` and leaves installed apps untouched.
 
-1. **Record** -- captures microphone audio (and optionally system audio) as a final 16kHz mono WAV, retaining mic/system stems while audio is kept
-2. **Transcribe** -- WhisperKit runs Whisper locally via CoreML, producing timestamped text segments
-3. **Diarize** -- FluidAudio clusters audio into speakers and extracts WeSpeaker embeddings (256-dim vectors)
-4. **Match** -- each speaker embedding is compared against the People voice library using cosine similarity. Known voices are auto-labeled; unknown speakers are presented for identification.
-5. **Save** -- the transcript is written as Obsidian-compatible markdown with YAML frontmatter
-
-See [docs/SPEC.md](docs/SPEC.md) for the full product specification.
-See [docs/SPEAKER_IDENTIFICATION_EXPERIMENTS.md](docs/SPEAKER_IDENTIFICATION_EXPERIMENTS.md) for the source-aware matching experiment plan.
-See [docs/SYSTEM_AUDIO_CAPTURE_EXPERIMENTS.md](docs/SYSTEM_AUDIO_CAPTURE_EXPERIMENTS.md) for system-audio capture diagnostics.
-
-## Data storage
-
-All data lives locally under `~/.meeting-recorder/`:
-
-```
-~/.meeting-recorder/
-  recordings/
-    recordings.json          # recording index
-    *.wav                    # mixed audio files
-    *.mic.wav                # microphone stems, while retained
-    *.sys.wav                # system-audio stems, while retained
-  people/
-    people.json              # people index
-    {uuid}/                  # per-person directory
-      {sample-uuid}.caf     # voice samples
-  meetings/
-    *.md                     # saved markdown transcripts
+```sh
+./package-dmg.sh
 ```
 
-## Architecture
+The script verifies the compressed disk image and writes it to the repository’s `release/` folder. For v1.0.0 the file is `release/MeetingRecorder-1.0.0.dmg`. If Finder automation or writable disk images are unavailable, the DMG uses the default Finder layout.
 
-The app is a SwiftUI menu bar application with a central `AppState` coordinator that owns the recording, transcription, people-matching, and playback subsystems. See [CLAUDE.md](CLAUDE.md) for a detailed architecture overview and component guide.
+## Versioning
 
-## Acknowledgments
+Releases use semantic versioning and Git tags of the form `vX.Y.Z`. Set `VERSION` in [swift/app-bundle.sh](swift/app-bundle.sh) for the app version and DMG filename. Increment `BUILD_NUMBER` for the internal bundle build. See the [changelog](CHANGELOG.md).
 
-- [WhisperKit](https://github.com/argmaxinc/WhisperKit) by argmaxinc -- on-device speech-to-text via CoreML
-- [FluidAudio](https://github.com/FluidInference/FluidAudio) by FluidInference -- on-device speaker diarization and embeddings
+## Technical notes
+
+- [Product specification](docs/SPEC.md)
+- [Speaker identification and matching](docs/SPEAKER_IDENTIFICATION_EXPERIMENTS.md)
+- [System audio capture diagnostics](docs/SYSTEM_AUDIO_CAPTURE_EXPERIMENTS.md)
+- [Architecture and component guide](CLAUDE.md)
 
 ## License
 
