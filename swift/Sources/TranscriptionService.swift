@@ -145,11 +145,11 @@ class TranscriptionService {
             if !tokens.isEmpty {
                 options.promptTokens = tokens
                 options.usePrefillPrompt = true
-                NSLog("[TranscriptionService] Domain terms prompt: \"\(promptText)\" → \(tokens.count) tokens")
+                NSLog("[TranscriptionService] Domain terms prompt length: \(tokens.count) tokens")
             }
         }
 
-        NSLog("[TranscriptionService] Starting WhisperKit transcription for: \(audioURL.lastPathComponent)")
+        NSLog("[TranscriptionService] Starting WhisperKit transcription")
         NSLog("[TranscriptionService] Model: \(currentModelId), Language: \(language ?? "auto")")
 
         let whisperResults = try await whisper.transcribe(
@@ -160,9 +160,6 @@ class TranscriptionService {
         NSLog("[TranscriptionService] WhisperKit returned \(whisperResults.count) result(s)")
         if let first = whisperResults.first {
             NSLog("[TranscriptionService] Segments: \(first.segments.count)")
-            for (i, seg) in first.segments.prefix(3).enumerated() {
-                NSLog("[TranscriptionService]   Segment \(i): [\(seg.start)-\(seg.end)] \"\(seg.text.prefix(80))\"")
-            }
         }
 
         guard let result = whisperResults.first, !result.segments.isEmpty else {
@@ -632,12 +629,12 @@ class TranscriptionService {
             return matches.first!.value
         } else if matches.count > 1 {
             // Multiple languages → auto-detect is better than guessing
-            NSLog("[TranscriptionService] Multiple languages detected in '\(input)', using auto-detect")
+            NSLog("[TranscriptionService] Multiple languages detected, using auto-detect")
             return nil
         }
 
         // No match → auto-detect
-        NSLog("[TranscriptionService] Unrecognized language '\(input)', using auto-detect")
+        NSLog("[TranscriptionService] Unrecognized language, using auto-detect")
         return nil
     }
 
